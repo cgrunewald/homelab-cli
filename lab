@@ -1,0 +1,998 @@
+#!/usr/bin/env python3
+"""lab - lightweight CLI to manage Proxmox VMs across pve1/pve2/pve3 over SSH.
+
+Single file, Python 3 stdlib only. The VMs themselves are the source of truth:
+labels live in Proxmox's native VM tags field, notes in the VM description,
+sizing/status come from "pvesh get /cluster/resources", and live IPs come from
+the QEMU guest agent.
+
+Configuration (lowest to highest precedence):
+  defaults -> ~/.config/lab/config.json -> LAB_* env vars -> CLI flags
+
+  {"nodes": ["pve1", "pve2", "pve3"], "ssh_user": null, "vm_user": "calvin",
+   "default_template": 9000, "default_node": "pve1", "connect_timeout": 2}
+
+  LAB_NODES=pve1,pve2   LAB_SSH_USER=root   LAB_VM_USER=calvin   LAB_CONFIG=/path/to/config.json
+
+ssh_user is optional. If unset, ssh is called as "ssh <node> ..." so that a
+"User root" entry in ~/.ssh/config is honoured. Set it (or pass --ssh-user root)
+to force "ssh root@<node>".
+"""
+
+import argparse
+import concurrent.futures
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+
+VERSION = "0.1.0"
+
+DEFAULTS = {
+    "nodes": ["pve1", "pve2", "pve3"],
+    "ssh_user": None,
+    "vm_user": "calvin",
+    "default_template": 9000,
+    "default_node": "pve1",
+    "connect_timeout": 2,
+}
+
+TAG_RE = re.compile(r"^[a-z0-9._+-]+$")
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+SNAP_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*$")
+
+
+class LabError(Exception):
+    """User-facing error; printed without a traceback."""
+
+
+def eprint(*a, **kw):
+    print(*a, file=sys.stderr, **kw)
+
+
+# --------------------------------------------------------------------------
+# Config
+# --------------------------------------------------------------------------
+
+def config_path():
+    return os.environ.get("LAB_CONFIG") or os.path.expanduser("~/.config/lab/config.json")
+
+
+def load_config(path=None, env=None):
+    env = os.environ if env is None else env
+    cfg = dict(DEFAULTS)
+    cfg["nodes"] = list(DEFAULTS["nodes"])
+    path = path or config_path()
+    if os.path.exists(path):
+        try:
+            with open(path) as f:
+                data = json.load(f)
+        except (OSError, ValueError) as e:
+            raise LabError("could not read config %s: %s" % (path, e))
+        if not isinstance(data, dict):
+            raise LabError("config %s must be a JSON object" % path)
+        for k, v in data.items():
+            if k in DEFAULTS:
+                cfg[k] = v
+    if env.get("LAB_NODES"):
+        cfg["nodes"] = env["LAB_NODES"].split(",")
+    if env.get("LAB_SSH_USER") is not None:
+        cfg["ssh_user"] = env["LAB_SSH_USER"] or None
+    if env.get("LAB_VM_USER"):
+        cfg["vm_user"] = env["LAB_VM_USER"]
+    if isinstance(cfg["nodes"], str):
+        cfg["nodes"] = cfg["nodes"].split(",")
+    cfg["nodes"] = [str(n).strip() for n in cfg["nodes"] if str(n).strip()]
+    if not cfg["nodes"]:
+        raise LabError("no nodes configured")
+    if not cfg.get("ssh_user"):
+        cfg["ssh_user"] = None
+    return cfg
+
+
+# --------------------------------------------------------------------------
+# SSH transport
+# --------------------------------------------------------------------------
+
+class Runner:
+    """Runs commands on Proxmox nodes over SSH. Tests substitute a fake."""
+
+    def __init__(self, cfg, verbose=False):
+        self.cfg = cfg
+        self.verbose = verbose
+
+    def target(self, node):
+        user = self.cfg.get("ssh_user")
+        return "%s@%s" % (user, node) if user else node
+
+    def ssh_argv(self, node, remote_cmd, connect_timeout=None):
+        ct = connect_timeout or self.cfg.get("connect_timeout", 2)
+        return [
+            "ssh",
+            "-o", "ConnectTimeout=%d" % int(ct),
+            "-o", "BatchMode=yes",
+            self.target(node),
+            remote_cmd,
+        ]
+
+    def run(self, node, argv, timeout=60, connect_timeout=None):
+        """argv: list of remote command words (quoted with shlex for the remote shell)."""
+        remote = argv if isinstance(argv, str) else shlex.join([str(a) for a in argv])
+        cmd = self.ssh_argv(node, remote, connect_timeout)
+        if self.verbose:
+            eprint("[lab] " + shlex.join(cmd))
+        try:
+            p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return 255, "", "timed out after %ss" % timeout
+        except FileNotFoundError:
+            raise LabError("ssh client not found on this machine")
+        return p.returncode, p.stdout, p.stderr
+
+
+def remote_json(runner, node, argv, timeout=30):
+    rc, out, err = runner.run(node, argv, timeout=timeout)
+    if rc != 0:
+        raise LabError("%s: %s failed (exit %s): %s" % (
+            node, " ".join(argv[:3]), rc, err.strip() or out.strip()))
+    try:
+        return json.loads(out or "null")
+    except ValueError:
+        raise LabError("%s: could not parse JSON from %s: %r" % (node, " ".join(argv[:3]), out[:200]))
+
+
+def check(runner, node, argv, timeout=120):
+    rc, out, err = runner.run(node, argv, timeout=timeout)
+    if rc != 0:
+        raise LabError("%s: %s failed (exit %s): %s" % (
+            node, shlex.join([str(a) for a in argv]), rc, err.strip() or out.strip()))
+    return out
+
+
+# --------------------------------------------------------------------------
+# Inventory
+# --------------------------------------------------------------------------
+
+RESOURCES_CMD = ["pvesh", "get", "/cluster/resources", "--type", "vm", "--output-format", "json"]
+
+
+def fetch_inventory(runner, nodes, verbose=False):
+    """Query all nodes in parallel.
+
+    Returns (vms, node_status): vms deduplicated by (node, vmid);
+    node_status maps configured node -> None if ok, else an error string.
+    """
+    results = {}
+
+    def query(n):
+        return runner.run(n, RESOURCES_CMD, timeout=30)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(nodes))) as ex:
+        futs = {ex.submit(query, n): n for n in nodes}
+        for f in concurrent.futures.as_completed(futs):
+            n = futs[f]
+            try:
+                results[n] = f.result()
+            except LabError:
+                raise
+            except Exception as e:  # pragma: no cover
+                results[n] = (255, "", str(e))
+
+    node_status = {}
+    seen = {}
+    for n in nodes:
+        rc, out, err = results.get(n, (255, "", "no result"))
+        if rc != 0:
+            msg = (err or out).strip().splitlines()
+            node_status[n] = msg[-1] if msg else "exit %s" % rc
+            continue
+        try:
+            data = json.loads(out or "[]")
+        except ValueError:
+            node_status[n] = "invalid JSON from pvesh"
+            continue
+        node_status[n] = None
+        for item in data or []:
+            if item.get("type") not in (None, "qemu"):
+                continue  # skip LXC containers
+            node = item.get("node") or n
+            vmid = item.get("vmid")
+            if vmid is None:
+                continue
+            key = (node, int(vmid))
+            if key not in seen:
+                seen[key] = item
+    vms = list(seen.values())
+
+    failed = [n for n in nodes if node_status.get(n) is not None]
+    if failed:
+        if len(failed) == len(nodes):
+            eprint("lab: could not reach any node: " +
+                   "; ".join("%s (%s)" % (n, node_status[n]) for n in failed))
+        elif verbose:
+            for n in failed:
+                eprint("lab: skipping %s: %s" % (n, node_status[n]))
+    return vms, node_status
+
+
+def vm_tags(vm):
+    raw = vm.get("tags") or ""
+    return sorted({t.strip() for t in re.split(r"[;, ]+", raw) if t.strip()})
+
+
+def resolve(vms, target, node=None):
+    target = str(target)
+    pool = [v for v in vms if node is None or v.get("node") == node]
+    if target.isdigit():
+        matches = [v for v in pool if int(v.get("vmid")) == int(target)]
+        kind = "VMID %s" % target
+    else:
+        matches = [v for v in pool if (v.get("name") or "").lower() == target.lower()]
+        kind = "name '%s'" % target
+    where = " on %s" % node if node else ""
+    if not matches:
+        raise LabError("no VM with %s%s" % (kind, where))
+    if len(matches) > 1:
+        locs = ", ".join("%s:%s (%s)" % (v.get("node"), v.get("vmid"), v.get("name")) for v in matches)
+        raise LabError("%s is ambiguous%s: %s. Specify --node <node>%s." % (
+            kind, where, locs, "" if target.isdigit() else " or use the VMID"))
+    return matches[0]
+
+
+# --------------------------------------------------------------------------
+# Formatting helpers
+# --------------------------------------------------------------------------
+
+SIZE_RE = re.compile(r"\s*(\d+(?:\.\d+)?)\s*([kmgt]?)(?:i?b)?\s*", re.I)
+
+
+def parse_size_mb(s):
+    """'8G', '8192M', '8GiB', '1T', '512' (MB) -> integer MB."""
+    m = SIZE_RE.fullmatch(str(s))
+    if not m:
+        raise LabError("invalid size '%s' (use e.g. 8G, 8192M, 512M)" % s)
+    val = float(m.group(1))
+    unit = m.group(2).lower()
+    mult = {"": 1, "k": 1 / 1024, "m": 1, "g": 1024, "t": 1024 * 1024}[unit]
+    mb = int(round(val * mult))
+    if mb <= 0:
+        raise LabError("invalid size '%s'" % s)
+    return mb
+
+
+def normalize_disk_size(s):
+    """Validate and normalize a disk size for 'qm disk resize' (e.g. 60G)."""
+    m = SIZE_RE.fullmatch(str(s))
+    if not m or float(m.group(1)) <= 0:
+        raise LabError("invalid disk size '%s' (use e.g. 60G, 120G, 512M)" % s)
+    unit = (m.group(2) or "G").upper()
+    return "%s%s" % (m.group(1), unit)
+
+
+def human_bytes(b):
+    if b is None:
+        return "-"
+    b = float(b)
+    for unit, div in (("T", 1024 ** 4), ("G", 1024 ** 3), ("M", 1024 ** 2), ("K", 1024)):
+        if b >= div:
+            v = b / div
+            if abs(v - round(v)) < 0.05:
+                return "%d%s" % (int(round(v)), unit)
+            return "%.1f%s" % (v, unit)
+    return "%dB" % int(b) if b else "0"
+
+
+def human_uptime(s):
+    if not s:
+        return "-"
+    s = int(s)
+    d, s = divmod(s, 86400)
+    h, s = divmod(s, 3600)
+    m, _ = divmod(s, 60)
+    parts = []
+    if d:
+        parts.append("%dd" % d)
+    if h or d:
+        parts.append("%dh" % h)
+    parts.append("%dm" % m)
+    return " ".join(parts)
+
+
+class Color:
+    def __init__(self, enabled):
+        self.enabled = enabled
+
+    def __call__(self, text, code):
+        if not self.enabled:
+            return text
+        return "\033[%sm%s\033[0m" % (code, text)
+
+
+def use_color(stream=None):
+    stream = stream or sys.stdout
+    if os.environ.get("NO_COLOR") is not None:
+        return False
+    if os.environ.get("TERM") == "dumb":
+        return False
+    try:
+        return stream.isatty()
+    except Exception:
+        return False
+
+
+STATUS_COLORS = {"running": "32", "stopped": "90", "paused": "33"}
+ANSI_RE = re.compile(r"\033\[[0-9;]*m")
+
+
+def visible_len(s):
+    return len(ANSI_RE.sub("", s))
+
+
+def render_table(headers, rows):
+    widths = [len(h) for h in headers]
+    for r in rows:
+        for i, c in enumerate(r):
+            widths[i] = max(widths[i], visible_len(str(c)))
+    lines = ["  ".join(h.ljust(widths[i]) for i, h in enumerate(headers)).rstrip()]
+    for r in rows:
+        cells = []
+        for i, c in enumerate(r):
+            c = str(c)
+            pad = widths[i] - visible_len(c)
+            cells.append(c + " " * pad if i < len(r) - 1 else c)
+        lines.append("  ".join(cells).rstrip())
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------
+# Guest agent IPs
+# --------------------------------------------------------------------------
+
+def extract_ipv4s(ifaces):
+    ips = []
+    for iface in ifaces or []:
+        if not isinstance(iface, dict) or iface.get("name") == "lo":
+            continue
+        for a in iface.get("ip-addresses") or []:
+            if a.get("ip-address-type") != "ipv4":
+                continue
+            ip = a.get("ip-address", "")
+            if ip.startswith("127.") or ip.startswith("169.254."):
+                continue
+            if ip and ip not in ips:
+                ips.append(ip)
+    return ips
+
+
+def guest_ips(runner, node, vmid):
+    rc, out, err = runner.run(node, ["qm", "guest", "cmd", str(vmid), "network-get-interfaces"],
+                             timeout=15)
+    if rc != 0:
+        return []
+    try:
+        data = json.loads(out)
+    except ValueError:
+        return []
+    if isinstance(data, dict):  # some versions wrap results
+        data = data.get("result", [])
+    return extract_ipv4s(data)
+
+
+def fetch_ips_parallel(runner, vms):
+    out = {}
+    running = [v for v in vms if v.get("status") == "running" and not v.get("template")]
+    if not running:
+        return out
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(running))) as ex:
+        futs = {ex.submit(guest_ips, runner, v.get("node"), v.get("vmid")): v for v in running}
+        for f in concurrent.futures.as_completed(futs):
+            v = futs[f]
+            try:
+                out[(v.get("node"), int(v.get("vmid")))] = f.result()
+            except Exception:
+                out[(v.get("node"), int(v.get("vmid")))] = []
+    return out
+
+
+def wait_for_ip(runner, node, vmid, timeout=45, interval=2, sleep=time.sleep, clock=time.monotonic):
+    deadline = clock() + timeout
+    while True:
+        ips = guest_ips(runner, node, vmid)
+        if ips:
+            return ips
+        if clock() >= deadline:
+            return []
+        sleep(interval)
+
+
+# --------------------------------------------------------------------------
+# Tags
+# --------------------------------------------------------------------------
+
+def normalize_tag(t):
+    t = t.strip().lower()
+    if not t:
+        return None
+    if not TAG_RE.match(t):
+        raise LabError("invalid tag '%s': allowed characters are a-z 0-9 . _ + -" % t)
+    return t
+
+
+def split_tags(s):
+    return [x for x in (normalize_tag(p) for p in re.split(r"[;,]", s)) if x]
+
+
+def apply_tag_specs(current, specs):
+    """Return the new sorted tag list.
+
+    +foo adds, -foo removes, bare foo,bar replaces the whole set.
+    """
+    tags = set(current)
+    replaced = False
+    for spec in specs:
+        spec = spec.strip()
+        if not spec:
+            continue
+        if spec[0] in "+-":
+            op, rest = spec[0], spec[1:]
+            items = split_tags(rest)
+            if not items:
+                raise LabError("empty tag in '%s'" % spec)
+            if op == "+":
+                tags.update(items)
+            else:
+                tags.difference_update(items)
+        else:
+            items = split_tags(spec)
+            if not replaced:
+                tags = set()
+                replaced = True
+            tags.update(items)
+    return sorted(tags)
+
+
+def set_tags_argv(vmid, tags):
+    if tags:
+        return ["qm", "set", str(vmid), "--tags", ";".join(tags)]
+    return ["qm", "set", str(vmid), "--delete", "tags"]
+
+
+def get_config(runner, node, vmid):
+    return remote_json(runner, node, ["pvesh", "get", "/nodes/%s/qemu/%s/config" % (node, vmid),
+                                      "--output-format", "json"]) or {}
+
+
+# --------------------------------------------------------------------------
+# Commands
+# --------------------------------------------------------------------------
+
+class Lab:
+    def __init__(self, cfg, runner=None, verbose=False):
+        self.cfg = cfg
+        self.verbose = verbose
+        self.runner = runner or Runner(cfg, verbose)
+        self._inv = None
+
+    def inventory(self):
+        if self._inv is None:
+            self._inv = fetch_inventory(self.runner, self.cfg["nodes"], self.verbose)
+        return self._inv
+
+    def all_vms(self):
+        return self.inventory()[0]
+
+    def find(self, target, node=None):
+        vms, status = self.inventory()
+        if not vms and status and all(s is not None for s in status.values()):
+            raise LabError("no Proxmox nodes reachable")
+        return resolve(vms, target, node)
+
+    # ---- ls ----
+    def cmd_ls(self, a):
+        vms, status = self.inventory()
+        if status and all(s is not None for s in status.values()):
+            return 2
+        if not a.all:
+            vms = [v for v in vms if not v.get("template")]
+        if a.node:
+            vms = [v for v in vms if v.get("node") == a.node]
+        for t in a.tag or []:
+            t = t.lower()
+            vms = [v for v in vms if t in [x.lower() for x in vm_tags(v)]]
+        vms.sort(key=lambda v: (v.get("node") or "", int(v.get("vmid"))))
+        ips = fetch_ips_parallel(self.runner, vms) if a.ips else {}
+
+        if a.json:
+            out = []
+            for v in vms:
+                d = {
+                    "vmid": v.get("vmid"), "name": v.get("name"), "node": v.get("node"),
+                    "status": v.get("status"), "template": bool(v.get("template")),
+                    "cpus": v.get("maxcpu"), "memory_bytes": v.get("maxmem"),
+                    "disk_bytes": v.get("maxdisk"), "uptime": v.get("uptime"),
+                    "tags": vm_tags(v),
+                }
+                if a.ips:
+                    d["ips"] = ips.get((v.get("node"), int(v.get("vmid"))), [])
+                out.append(d)
+            print(json.dumps(out, indent=2))
+            return 0
+
+        c = Color(use_color())
+        headers = ["VMID", "NAME", "NODE", "STATUS", "CPU", "RAM", "DISK", "TAGS"]
+        if a.ips:
+            headers.append("IP")
+        rows = []
+        for v in vms:
+            status_ = "template" if v.get("template") else (v.get("status") or "-")
+            scode = "36" if status_ == "template" else STATUS_COLORS.get(status_, "0")
+            tags = vm_tags(v)
+            row = [
+                str(v.get("vmid")),
+                v.get("name") or "-",
+                v.get("node") or "-",
+                c(status_, scode),
+                str(v.get("maxcpu") or "-"),
+                human_bytes(v.get("maxmem")),
+                human_bytes(v.get("maxdisk")),
+                c(",".join(tags), "35") if tags else "",
+            ]
+            if a.ips:
+                row.append(",".join(ips.get((v.get("node"), int(v.get("vmid"))), [])))
+            rows.append(row)
+        if rows:
+            print(render_table(headers, rows))
+        else:
+            eprint("no VMs found")
+        return 0
+
+    # ---- info ----
+    def snapshots(self, node, vmid):
+        data = remote_json(self.runner, node, ["pvesh", "get", "/nodes/%s/qemu/%s/snapshot" % (node, vmid),
+                                               "--output-format", "json"]) or []
+        snaps = [s for s in data if s.get("name") != "current"]
+        snaps.sort(key=lambda s: s.get("snaptime") or 0)
+        return snaps
+
+    def cmd_info(self, a):
+        v = self.find(a.target, a.node)
+        node, vmid = v.get("node"), v.get("vmid")
+        cfg = get_config(self.runner, node, vmid)
+        snaps = self.snapshots(node, vmid)
+        ips = guest_ips(self.runner, node, vmid) if v.get("status") == "running" else []
+        tags = vm_tags({"tags": cfg.get("tags", v.get("tags"))})
+        desc = (cfg.get("description") or "").rstrip("\n")
+        is_tpl = bool(v.get("template"))
+        if a.json:
+            print(json.dumps({
+                "vmid": vmid, "name": v.get("name"), "node": node, "status": v.get("status"),
+                "template": is_tpl, "uptime": v.get("uptime"),
+                "cpus": v.get("maxcpu"), "memory_bytes": v.get("maxmem"),
+                "disk_bytes": v.get("maxdisk"), "ips": ips, "tags": tags,
+                "description": desc,
+                "snapshots": [{"name": s.get("name"), "description": s.get("description", ""),
+                               "snaptime": s.get("snaptime")} for s in snaps],
+            }, indent=2))
+            return 0
+        c = Color(use_color())
+        status = "template" if is_tpl else (v.get("status") or "-")
+        scode = "36" if is_tpl else STATUS_COLORS.get(status, "0")
+        fields = [
+            ("VMID", str(vmid)),
+            ("Name", v.get("name") or "-"),
+            ("Node", node),
+            ("Status", c(status, scode)),
+            ("Uptime", human_uptime(v.get("uptime"))),
+            ("CPU", "%s cores" % (v.get("maxcpu") or "-")),
+            ("RAM", human_bytes(v.get("maxmem"))),
+            ("Disk", human_bytes(v.get("maxdisk"))),
+            ("IP", ", ".join(ips) if ips else "-"),
+            ("Tags", ", ".join(tags) if tags else "-"),
+        ]
+        for k, val in fields:
+            print("%-11s%s" % (k + ":", val))
+        dl = desc.splitlines()
+        print("%-11s%s" % ("Note:", dl[0] if dl else "-"))
+        for line in dl[1:]:
+            print("%-11s%s" % ("", line))
+        if snaps:
+            print("Snapshots:")
+            for s in snaps:
+                ts = s.get("snaptime")
+                when = time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)) if ts else ""
+                d = (s.get("description") or "").strip().splitlines()
+                extra = "  " + d[0] if d else ""
+                print(("  - %s  %s%s" % (s.get("name"), when, extra)).rstrip())
+        else:
+            print("%-11s%s" % ("Snapshots:", "-"))
+        return 0
+
+    # ---- new ----
+    def next_vmid(self, vms):
+        used = {int(v.get("vmid")) for v in vms}
+        i = 100
+        while i in used:
+            i += 1
+        return i
+
+    def cmd_new(self, a):
+        if not NAME_RE.match(a.name):
+            raise LabError("invalid VM name '%s' (letters, digits, . _ - ; must start alphanumeric)" % a.name)
+        vms, status = self.inventory()
+        if status and all(s is not None for s in status.values()):
+            raise LabError("no Proxmox nodes reachable")
+        node = a.node or self.cfg.get("default_node") or self.cfg["nodes"][0]
+        tpl = int(a.template if a.template is not None else self.cfg.get("default_template", 9000))
+        dup = [v for v in vms if (v.get("name") or "").lower() == a.name.lower()]
+        if dup:
+            raise LabError("a VM named '%s' already exists: %s" % (
+                a.name, ", ".join("%s:%s" % (v.get("node"), v.get("vmid")) for v in dup)))
+        if a.vmid is not None:
+            vmid = int(a.vmid)
+            if vmid < 100:
+                raise LabError("VMID must be >= 100")
+            clash = [v for v in vms if int(v.get("vmid")) == vmid]
+            if clash:
+                raise LabError("VMID %s is already used by %s on %s" % (
+                    vmid, clash[0].get("name"), clash[0].get("node")))
+        else:
+            vmid = self.next_vmid(vms)
+        tpl_vm = [v for v in vms if int(v.get("vmid")) == tpl]
+        if not tpl_vm:
+            raise LabError("template %s not found on any reachable node" % tpl)
+        if not tpl_vm[0].get("template"):
+            raise LabError("VM %s (%s) is not a template" % (tpl, tpl_vm[0].get("name")))
+        tpl_node = tpl_vm[0].get("node") or node
+
+        # validate options before touching anything
+        mem_mb = parse_size_mb(a.ram) if a.ram is not None else None
+        disk_size = normalize_disk_size(a.disk) if a.disk is not None else None
+        new_tags = sorted(set(split_tags(a.tags))) if a.tags else []
+        if a.cores is not None and a.cores < 1:
+            raise LabError("--cores must be >= 1")
+
+        clone = ["qm", "clone", str(tpl), str(vmid), "--name", a.name]
+        if tpl_node != node:
+            clone += ["--target", node]
+        if a.full:
+            clone += ["--full", "1"]
+        eprint("cloning template %s -> %s (%s) on %s..." % (tpl, vmid, a.name, node))
+        check(self.runner, tpl_node, clone, timeout=1800)
+
+        sets = []
+        if a.cores is not None:
+            sets += ["--cores", str(a.cores)]
+        if mem_mb is not None:
+            sets += ["--memory", str(mem_mb)]
+        if new_tags:
+            sets += ["--tags", ";".join(new_tags)]
+        if a.note is not None:
+            sets += ["--description", a.note]
+        if sets:
+            check(self.runner, node, ["qm", "set", str(vmid)] + sets)
+        if disk_size is not None:
+            rc, out, err = self.runner.run(node, ["qm", "disk", "resize", str(vmid), "scsi0", disk_size],
+                                          timeout=300)
+            if rc != 0:
+                eprint("lab: warning: disk resize failed: " + (err or out).strip())
+
+        if a.no_start:
+            print("created %s (%s) on %s (not started)" % (a.name, vmid, node))
+            return 0
+        check(self.runner, node, ["qm", "start", str(vmid)], timeout=120)
+        eprint("started %s (%s) on %s; waiting for IP..." % (a.name, vmid, node))
+        ips = wait_for_ip(self.runner, node, vmid, timeout=a.wait)
+        if ips:
+            print("%s is up at %s" % (a.name, ips[0]))
+            print("ssh %s@%s" % (self.cfg.get("vm_user") or "calvin", ips[0]))
+        else:
+            print("%s started, but no IP reported by the guest agent after %ss." % (a.name, a.wait))
+            print("try: lab ssh %s" % a.name)
+        return 0
+
+    # ---- ssh ----
+    def cmd_ssh(self, a):
+        v = self.find(a.target, a.node)
+        if v.get("status") != "running":
+            raise LabError("%s (%s) is %s" % (v.get("name"), v.get("vmid"), v.get("status")))
+        ips = guest_ips(self.runner, v.get("node"), v.get("vmid"))
+        if not ips:
+            raise LabError("no IP reported by the guest agent for %s "
+                           "(is qemu-guest-agent installed and running?)" % v.get("name"))
+        user = a.user or self.cfg.get("vm_user") or "calvin"
+        argv = ["ssh", "%s@%s" % (user, ips[0])] + list(a.cmd or [])
+        if self.verbose:
+            eprint("[lab] exec " + shlex.join(argv))
+        os.execvp("ssh", argv)
+
+    # ---- tag ----
+    def cmd_tag(self, a):
+        v = self.find(a.target, a.node)
+        node, vmid = v.get("node"), v.get("vmid")
+        cfg = get_config(self.runner, node, vmid)
+        current = vm_tags({"tags": cfg.get("tags", v.get("tags"))})
+        specs = list(a.specs or [])
+        if not specs and not a.clear:
+            print(" ".join(current))
+            return 0
+        if a.clear and specs:
+            raise LabError("--clear cannot be combined with tag specs")
+        new = [] if a.clear else apply_tag_specs(current, specs)
+        if new != current:
+            check(self.runner, node, set_tags_argv(vmid, new))
+        print(" ".join(new))
+        return 0
+
+    # ---- note ----
+    def cmd_note(self, a):
+        v = self.find(a.target, a.node)
+        node, vmid = v.get("node"), v.get("vmid")
+        if a.clear and a.text:
+            raise LabError("--clear cannot be combined with note text")
+        if a.clear:
+            check(self.runner, node, ["qm", "set", str(vmid), "--delete", "description"])
+            return 0
+        if a.text:
+            text = " ".join(a.text)
+            check(self.runner, node, ["qm", "set", str(vmid), "--description", text])
+            return 0
+        cfg = get_config(self.runner, node, vmid)
+        desc = (cfg.get("description") or "").rstrip("\n")
+        if desc:
+            print(desc)
+        return 0
+
+    # ---- power ----
+    def cmd_start(self, a):
+        v = self.find(a.target, a.node)
+        if v.get("status") == "running":
+            print("%s is already running" % v.get("name"))
+            return 0
+        check(self.runner, v["node"], ["qm", "start", str(v["vmid"])], timeout=120)
+        print("started %s (%s) on %s" % (v.get("name"), v["vmid"], v["node"]))
+        return 0
+
+    def cmd_stop(self, a):
+        v = self.find(a.target, a.node)
+        if v.get("status") != "running":
+            print("%s is already %s" % (v.get("name"), v.get("status")))
+            return 0
+        if a.force:
+            check(self.runner, v["node"], ["qm", "stop", str(v["vmid"])], timeout=120)
+            print("stopped %s (%s) on %s (forced)" % (v.get("name"), v["vmid"], v["node"]))
+        else:
+            check(self.runner, v["node"], ["qm", "shutdown", str(v["vmid"]), "--timeout", "120"],
+                  timeout=180)
+            print("shut down %s (%s) on %s" % (v.get("name"), v["vmid"], v["node"]))
+        return 0
+
+    def cmd_reboot(self, a):
+        v = self.find(a.target, a.node)
+        check(self.runner, v["node"], ["qm", "reboot", str(v["vmid"])], timeout=180)
+        print("rebooted %s (%s) on %s" % (v.get("name"), v["vmid"], v["node"]))
+        return 0
+
+    # ---- snap ----
+    def cmd_snap(self, a):
+        v = self.find(a.target, a.node)
+        node, vmid = v["node"], str(v["vmid"])
+        action = a.action or "ls"
+        if action == "ls":
+            snaps = self.snapshots(node, vmid)
+            if a.json:
+                print(json.dumps(snaps, indent=2))
+                return 0
+            if not snaps:
+                print("no snapshots")
+            for s in snaps:
+                ts = s.get("snaptime")
+                when = time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)) if ts else ""
+                d = (s.get("description") or "").strip().splitlines()
+                extra = "  " + d[0] if d else ""
+                print(("%-24s%s%s" % (s.get("name"), when, extra)).rstrip())
+            return 0
+        if not a.snap:
+            raise LabError("snap %s requires a snapshot name" % action)
+        if not SNAP_RE.match(a.snap):
+            raise LabError("invalid snapshot name '%s' (letters, digits, _ -; must start with a letter)" % a.snap)
+        if action == "create":
+            argv = ["qm", "snapshot", vmid, a.snap]
+            if a.desc:
+                argv += ["--description", a.desc]
+            check(self.runner, node, argv, timeout=600)
+            print("snapshot '%s' created for %s" % (a.snap, v.get("name")))
+        elif action == "rollback":
+            check(self.runner, node, ["qm", "rollback", vmid, a.snap], timeout=600)
+            print("%s rolled back to '%s'" % (v.get("name"), a.snap))
+        elif action == "rm":
+            check(self.runner, node, ["qm", "delsnapshot", vmid, a.snap], timeout=600)
+            print("snapshot '%s' deleted from %s" % (a.snap, v.get("name")))
+        return 0
+
+    # ---- rm ----
+    def cmd_rm(self, a):
+        v = self.find(a.target, a.node)
+        node, vmid = v["node"], str(v["vmid"])
+        label = "%s (%s on %s)" % (v.get("name"), vmid, node)
+        if not a.force:
+            if not sys.stdin.isatty():
+                raise LabError("refusing to destroy %s without confirmation; pass --force" % label)
+            ans = input("Destroy %s? This deletes its disks. [y/N] " % label).strip().lower()
+            if ans not in ("y", "yes"):
+                print("aborted")
+                return 1
+        if v.get("status") == "running":
+            check(self.runner, node, ["qm", "stop", vmid], timeout=120)
+        check(self.runner, node, ["qm", "destroy", vmid, "--purge"], timeout=600)
+        print("destroyed %s" % label)
+        return 0
+
+
+# --------------------------------------------------------------------------
+# Argument parsing
+# --------------------------------------------------------------------------
+
+def build_parser():
+    p = argparse.ArgumentParser(
+        prog="lab",
+        description="Manage Proxmox VMs across pve1/pve2/pve3 over SSH. "
+                    "Tags and notes are stored on the VMs themselves (Proxmox tags/description).",
+        epilog="Targets may be a VMID (101) or a VM name (claude-1, case-insensitive). "
+               "Nodes are reached as 'ssh <node>'; set 'User root' for them in ~/.ssh/config, "
+               "or pass --ssh-user root.",
+    )
+    p.add_argument("--version", action="version", version="lab " + VERSION)
+    p.add_argument("-v", "--verbose", action="store_true", help="show skipped nodes and ssh commands")
+    p.add_argument("--ssh-user", help="SSH user for nodes (default: none, use ~/.ssh/config)")
+    p.add_argument("--nodes", help="comma-separated node list (overrides LAB_NODES/config)")
+    sub = p.add_subparsers(dest="command", metavar="<command>")
+
+    def target_opts(sp):
+        sp.add_argument("--node", help="restrict target lookup to this node")
+
+    s = sub.add_parser("ls", help="list VMs")
+    s.add_argument("--tag", action="append", help="only VMs with this tag (repeatable, AND)")
+    s.add_argument("--node", help="only VMs on this node")
+    s.add_argument("--all", action="store_true", help="include templates")
+    s.add_argument("--ips", action="store_true", help="fetch live IPv4s via guest agent")
+    s.add_argument("--json", action="store_true", help="JSON output")
+
+    s = sub.add_parser("info", help="show details for one VM")
+    s.add_argument("target")
+    target_opts(s)
+    s.add_argument("--json", action="store_true")
+
+    s = sub.add_parser("new", help="clone a VM from a template")
+    s.add_argument("name")
+    s.add_argument("--node", help="node to create on (default: default_node)")
+    s.add_argument("--template", type=int, help="template VMID (default 9000)")
+    s.add_argument("--vmid", type=int, help="VMID to use (default: next free >= 100)")
+    s.add_argument("--cores", type=int)
+    s.add_argument("--ram", help="e.g. 8G, 8192M")
+    s.add_argument("--disk", help="grow scsi0 to e.g. 60G")
+    s.add_argument("--tags", help="comma-separated tags")
+    s.add_argument("--note", help="description/note")
+    s.add_argument("--full", action="store_true", help="full clone instead of linked clone")
+    s.add_argument("--no-start", action="store_true", help="do not start after creating")
+    s.add_argument("--wait", type=int, default=45, help="seconds to wait for guest IP (default 45)")
+
+    s = sub.add_parser("ssh", help="ssh into a VM by name or VMID; remote command goes after --")
+    s.add_argument("target")
+    target_opts(s)
+    s.add_argument("--user", help="VM login user (default vm_user, calvin)")
+    s.add_argument("cmd", nargs="*", help="remote command (put it after --)")
+
+    s = sub.add_parser("tag", help="show or change VM tags: +foo add, -foo remove, foo,bar replace")
+    s.add_argument("target")
+    s.add_argument("specs", nargs="*", help="+foo, -foo, or foo,bar")
+    target_opts(s)
+    s.add_argument("--clear", action="store_true", help="remove all tags")
+
+    s = sub.add_parser("note", help="show or set the VM note (description)")
+    s.add_argument("target")
+    s.add_argument("text", nargs="*")
+    target_opts(s)
+    s.add_argument("--clear", action="store_true", help="delete the note")
+
+    for name, hlp in (("start", "start a VM"), ("reboot", "reboot a VM")):
+        s = sub.add_parser(name, help=hlp)
+        s.add_argument("target")
+        target_opts(s)
+
+    s = sub.add_parser("stop", help="gracefully shut down a VM (qm shutdown)")
+    s.add_argument("target")
+    target_opts(s)
+    s.add_argument("--force", action="store_true", help="hard stop (qm stop)")
+
+    s = sub.add_parser("snap", help="manage snapshots: ls | create | rollback | rm")
+    s.add_argument("target")
+    s.add_argument("action", nargs="?", default="ls", choices=["ls", "create", "rollback", "rm"])
+    s.add_argument("snap", nargs="?")
+    target_opts(s)
+    s.add_argument("--desc", help="snapshot description (create)")
+    s.add_argument("--json", action="store_true")
+
+    s = sub.add_parser("rm", help="stop and destroy a VM")
+    s.add_argument("target")
+    target_opts(s)
+    s.add_argument("--force", action="store_true", help="do not ask for confirmation")
+    return p
+
+
+GLOBAL_VALUE_OPTS = ("--ssh-user", "--nodes")
+
+
+def find_subcommand(argv):
+    i = 0
+    while i < len(argv):
+        t = argv[i]
+        if t in GLOBAL_VALUE_OPTS:
+            i += 2
+            continue
+        if t.startswith("-"):
+            i += 1
+            continue
+        return i
+    return None
+
+
+def main(argv=None, runner=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    parser = build_parser()
+    idx = find_subcommand(argv)
+    subcmd = argv[idx] if idx is not None else None
+
+    remote_cmd = None
+    head = argv
+    if subcmd == "ssh" and "--" in argv[idx:]:
+        i = argv.index("--", idx)
+        head, remote_cmd = argv[:i], argv[i + 1:]
+
+    try:
+        a, unknown = parser.parse_known_args(head)
+    except SystemExit as e:
+        return e.code if isinstance(e.code, int) else 1
+
+    if unknown:
+        # "lab tag x -foo": argparse sees -foo as an unknown option; keep it as a spec.
+        if a.command == "tag" and all(re.match(r"^-[^-]", u) for u in unknown):
+            a.specs = list(a.specs or []) + unknown
+        else:
+            eprint("lab: unrecognized arguments: " + " ".join(unknown))
+            return 2
+
+    if a.command is None:
+        parser.print_help()
+        return 0
+
+    if a.command == "ssh":
+        cmd = list(a.cmd or [])
+        if cmd and cmd[0] == "--":
+            cmd = cmd[1:]
+        if remote_cmd is not None:
+            cmd = cmd + remote_cmd
+        a.cmd = cmd
+
+    try:
+        cfg = load_config()
+        if a.nodes:
+            cfg["nodes"] = [n.strip() for n in a.nodes.split(",") if n.strip()]
+        if a.ssh_user is not None:
+            cfg["ssh_user"] = a.ssh_user or None
+        lab = Lab(cfg, runner=runner, verbose=a.verbose)
+        fn = getattr(lab, "cmd_" + a.command)
+        return fn(a) or 0
+    except LabError as e:
+        eprint("lab: %s" % e)
+        return 1
+    except KeyboardInterrupt:
+        eprint("\nlab: interrupted")
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
