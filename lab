@@ -10,7 +10,11 @@ Configuration (lowest to highest precedence):
   defaults -> ~/.config/lab/config.json -> LAB_* env vars -> CLI flags
 
   {"nodes": ["pve1", "pve2", "pve3"], "ssh_user": null, "vm_user": "calvin",
-   "default_template": 9000, "default_node": "pve1", "connect_timeout": 2}
+   "default_template": 9000, "default_node": "pve1", "connect_timeout": 2,
+   "ssh_pubkeys": ["~/.ssh/id_ed25519.pub"], "image_packages": ["git", ...]}
+
+"lab new" clones the newest image made by "lab image build" on the node, and
+falls back to default_template.
 
   LAB_NODES=pve1,pve2   LAB_SSH_USER=root   LAB_VM_USER=calvin   LAB_CONFIG=/path/to/config.json
 
@@ -20,16 +24,20 @@ to force "ssh root@<node>".
 """
 
 import argparse
+import base64
+import binascii
 import concurrent.futures
+import getpass
 import json
 import os
 import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 DEFAULTS = {
     "nodes": ["pve1", "pve2", "pve3"],
@@ -38,7 +46,15 @@ DEFAULTS = {
     "default_template": 9000,
     "default_node": "pve1",
     "connect_timeout": 2,
+    "ssh_pubkeys": ["~/.ssh/id_ed25519.pub"],
+    "image_url": "https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img",
+    "image_packages": ["qemu-guest-agent", "git", "gh", "curl", "jq", "ripgrep", "tmux", "unzip",
+                       "xz-utils", "build-essential", "python3-venv", "docker.io"],
+    "node_major": 24,
 }
+
+IMAGE_TAG = "lab-image"      # templates made by "lab image build"
+MANAGED_TAG = "lab-managed"  # VMs set up by "lab provision"
 
 TAG_RE = re.compile(r"^[a-z0-9._+-]+$")
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
@@ -132,6 +148,41 @@ class Runner:
         except FileNotFoundError:
             raise LabError("ssh client not found on this machine")
         return p.returncode, p.stdout, p.stderr
+
+    def script(self, node, script, timeout=3600):
+        """Run a bash script on a node, streaming its output to stderr."""
+        cmd = self.ssh_argv(node, "bash -s")
+        if self.verbose:
+            eprint("[lab] " + shlex.join(cmd))
+        try:
+            return subprocess.run(cmd, input=script, text=True, stdout=sys.stderr, timeout=timeout).returncode
+        except subprocess.TimeoutExpired:
+            return 255
+
+    def vm(self, ip, host_key, command, data=b"", timeout=900, stream=False):
+        """Run a command on a VM as vm_user, accepting only host_key.
+
+        data goes to stdin, which keeps secrets out of process arguments.
+        """
+        with tempfile.TemporaryDirectory(prefix="lab-") as d:
+            known = os.path.join(d, "known_hosts")
+            with open(known, "w") as f:
+                f.write("lab-vm %s\n" % host_key)
+            cmd = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+                   "-o", "StrictHostKeyChecking=yes", "-o", "HostKeyAlias=lab-vm",
+                   "-o", "UserKnownHostsFile=" + known, "-o", "GlobalKnownHostsFile=/dev/null",
+                   "-o", "ForwardAgent=no",
+                   "%s@%s" % (self.cfg.get("vm_user") or "calvin", ip), command]
+            if self.verbose:
+                eprint("[lab] " + shlex.join(cmd))
+            try:
+                p = subprocess.run(cmd, input=data, timeout=timeout,
+                                   stdout=sys.stderr if stream else subprocess.PIPE,
+                                   stderr=None if stream else subprocess.PIPE)
+            except subprocess.TimeoutExpired:
+                return 255, "", "timed out after %ss" % timeout
+        return (p.returncode, (p.stdout or b"").decode("utf-8", "replace"),
+                (p.stderr or b"").decode("utf-8", "replace"))
 
 
 def remote_json(runner, node, argv, timeout=30):
@@ -357,6 +408,8 @@ def extract_ipv4s(ifaces):
     for iface in ifaces or []:
         if not isinstance(iface, dict) or iface.get("name") == "lo":
             continue
+        if re.match(r"docker|br-|veth", iface.get("name") or ""):
+            continue  # container networks inside the VM
         for a in iface.get("ip-addresses") or []:
             if a.get("ip-address-type") != "ipv4":
                 continue
@@ -467,6 +520,401 @@ def get_config(runner, node, vmid):
 
 
 # --------------------------------------------------------------------------
+# Images
+# --------------------------------------------------------------------------
+
+# Runs on the Proxmox node. main reads /dev/null so that no command can
+# swallow the rest of the script from stdin.
+IMAGE_SCRIPT = r'''
+set -euo pipefail
+main() {
+  for t in virt-customize qemu-img; do
+    command -v $t >/dev/null || { apt-get update -q; apt-get install -yq libguestfs-tools; }
+  done
+  work=$(mktemp -d /var/tmp/lab-image.XXXXXX)
+  created=
+  cleanup() {
+    rc=$?
+    rm -rf "$work"
+    if [ $rc -ne 0 ] && [ -n "$created" ]; then qm destroy "$VMID" --purge || true; fi
+    exit $rc
+  }
+  trap cleanup EXIT
+  cd "$work"
+  file=$(basename "$IMAGE_URL")
+  echo "downloading $file"
+  curl -fsSLO "$IMAGE_URL"
+  curl -fsSL "$(dirname "$IMAGE_URL")/SHA256SUMS" -o SHA256SUMS
+  grep -E "[ *]$file\$" SHA256SUMS | sha256sum -c -
+  qemu-img resize -f qcow2 "$file" 12G
+  cat > node.sh <<'EOF'
+set -eu
+base=https://nodejs.org/dist/latest-v$1.x
+cd /tmp
+curl -fsSL $base/SHASUMS256.txt -o node.sums
+f=$(awk '$2 ~ /linux-x64.tar.xz$/ {print $2}' node.sums)
+curl -fsSLO $base/$f
+grep " $f\$" node.sums | sha256sum -c -
+tar -xJf $f -C /usr/local --strip-components=1 --no-same-owner
+rm -f $f node.sums
+EOF
+  cat > ssh.conf <<'EOF'
+PasswordAuthentication no
+EOF
+  virt-customize -a "$file" \
+    --run-command 'growpart /dev/sda 1 && resize2fs /dev/sda1' \
+    --update --install "$PACKAGES" \
+    --copy-in node.sh:/root --run-command "bash /root/node.sh $NODE_MAJOR" --delete /root/node.sh \
+    --copy-in ssh.conf:/etc/ssh/sshd_config.d --move /etc/ssh/sshd_config.d/ssh.conf:/etc/ssh/sshd_config.d/10-lab.conf \
+    --run-command 'apt-get clean; cloud-init clean --logs; rm -f /etc/ssh/ssh_host_*' \
+    --truncate /etc/machine-id
+  printf '%s\n' "$PUBKEYS" > keys.pub
+  qm create "$VMID" --name "$NAME" --memory 8192 --cores 4 --cpu host --ostype l26 \
+    --net0 virtio,bridge=vmbr0 --scsihw virtio-scsi-single --serial0 socket --vga serial0 \
+    --agent enabled=1 --tags "$TAG" --description "$NOTE"
+  created=1
+  qm set "$VMID" --scsi0 "$STORAGE:0,import-from=$work/$file,discard=on,ssd=1"
+  qm disk resize "$VMID" scsi0 "$DISK"
+  qm set "$VMID" --boot order=scsi0 --ide2 "$STORAGE:cloudinit" \
+    --ciuser "$CIUSER" --ipconfig0 ip=dhcp --sshkeys "$work/keys.pub"
+  qm template "$VMID"
+}
+main </dev/null
+'''
+
+
+def pick_storage(storages, wanted=None):
+    ok = [s for s in storages if s.get("active") and "images" in (s.get("content") or "").split(",")]
+    if wanted:
+        ok = [s for s in ok if s.get("storage") == wanted]
+        if not ok:
+            raise LabError("storage '%s' is not active or cannot hold VM disks" % wanted)
+    if not ok:
+        raise LabError("no active storage can hold VM disks")
+    # Both of these make instant copy-on-write clones.
+    rank = {"zfspool": 0, "lvmthin": 1}
+    return min(ok, key=lambda s: (rank.get(s.get("type"), 2), -(s.get("avail") or 0)))["storage"]
+
+
+def newest_image(vms, node):
+    images = [v for v in vms if v.get("node") == node and v.get("template") and IMAGE_TAG in vm_tags(v)]
+    return max(images, key=lambda v: (v.get("name") or "", int(v["vmid"])), default=None)
+
+
+# --------------------------------------------------------------------------
+# Keys kept on this Mac
+# --------------------------------------------------------------------------
+
+ACCOUNT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+KEYCHAIN_SERVICE = "lab-claude"
+SECRET_SERVICE = "lab-secret"
+SECRET_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+SECRET_MAX = 2048  # bytes; "security" reads short command lines
+
+
+def write_private(path, text):
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))  # created 0600
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+
+
+class Keys:
+    """Claude tokens (macOS Keychain) and Codex logins (0600 files).
+
+    A Claude token is shared by every VM. Codex rotates its tokens, so each
+    login is lent to one VM at a time and taken back when the VM goes away.
+    """
+
+    def __init__(self, root=None, run=subprocess.run):
+        self.root = root or os.path.join(os.path.dirname(config_path()), "keys")
+        self.index = os.path.join(self.root, "index.json")
+        self.run = run
+
+    def load(self):
+        try:
+            with open(self.index) as f:
+                d = json.load(f)
+        except FileNotFoundError:
+            d = {}
+        return {"claude": list(d.get("claude", [])), "codex": dict(d.get("codex", {})),
+                "secrets": dict(d.get("secrets", {}))}
+
+    def save(self, d):
+        write_private(self.index, json.dumps(d, indent=2) + "\n")
+
+    def codex_path(self, name):
+        return os.path.join(self.root, "codex", name + ".json")
+
+    def keychain_get(self, service, name):
+        p = self.run(["security", "find-generic-password", "-s", service, "-a", name, "-w"],
+                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        return p.stdout.strip() if p.returncode == 0 else None
+
+    def keychain_set(self, service, name, value):
+        # Through stdin: arguments are visible to other processes.
+        p = self.run(["security", "-i"], text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                     input='add-generic-password -U -s %s -a "%s" -w "%s"\n' % (service, name, value))
+        if p.returncode != 0 or self.keychain_get(service, name) != value:
+            raise LabError("could not save '%s' in the Keychain" % name)
+
+    def keychain_delete(self, service, name):
+        self.run(["security", "delete-generic-password", "-s", service, "-a", name],
+                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def claude_token(self, name):
+        token = self.keychain_get(KEYCHAIN_SERVICE, name)
+        if token is None:
+            raise LabError("Claude token '%s' is not in the Keychain; run: lab keys add claude %s" % (name, name))
+        return token
+
+    def add_claude(self, name, token):
+        if not re.match(r"^sk-ant-oat[A-Za-z0-9_-]+$", token):
+            raise LabError("that is not a subscription token from 'claude setup-token'")
+        self.keychain_set(KEYCHAIN_SERVICE, name, token)
+        d = self.load()
+        d["claude"] = sorted(set(d["claude"]) | {name})
+        self.save(d)
+
+    def add_codex(self, name, text):
+        check_codex_login(text)
+        write_private(self.codex_path(name), text)
+        d = self.load()
+        d["codex"][name] = None
+        self.save(d)
+
+    def remove(self, provider, name):
+        d = self.load()
+        if name not in d[provider]:
+            raise LabError("no %s key named '%s'" % (provider, name))
+        if provider == "claude":
+            self.keychain_delete(KEYCHAIN_SERVICE, name)
+            d["claude"].remove(name)
+        else:
+            if d["codex"][name] not in (None, "stale"):
+                raise LabError("codex login '%s' is in use by %s" % (name, d["codex"][name]))
+            if os.path.exists(self.codex_path(name)):
+                os.unlink(self.codex_path(name))
+            del d["codex"][name]
+        self.save(d)
+
+    # Secrets are granted to a VM's UUID, since Proxmox reuses VM IDs. The
+    # index maps secret -> {uuid: VM name}; values are only in the Keychain.
+    def set_secret(self, name, value):
+        if not value or len(value) > SECRET_MAX or b"\0" in value:
+            raise LabError("a secret must be 1 to %d bytes without NUL" % SECRET_MAX)
+        self.keychain_set(SECRET_SERVICE, name, base64.b64encode(value).decode())
+        d = self.load()
+        d["secrets"].setdefault(name, {})
+        self.save(d)
+
+    def secret(self, name):
+        value = self.keychain_get(SECRET_SERVICE, name)
+        try:
+            return base64.b64decode(value or "", validate=True) or None
+        except (binascii.Error, ValueError):
+            return None
+
+    def remove_secret(self, name):
+        d = self.load()
+        self.keychain_delete(SECRET_SERVICE, name)
+        del d["secrets"][name]
+        self.save(d)
+
+    def grant(self, uuid, vm_name, names):
+        d = self.load()
+        for n in names:
+            d["secrets"][n][uuid] = vm_name
+        self.save(d)
+
+    def revoke(self, uuid, names=None):
+        d = self.load()
+        for n, vms in d["secrets"].items():
+            if names is None or n in names:
+                vms.pop(uuid, None)
+        self.save(d)
+
+    def granted(self, uuid):
+        return sorted(n for n, vms in self.load()["secrets"].items() if uuid in vms)
+
+    def codex_lease(self, vm):
+        return next((n for n, user in self.load()["codex"].items() if user == vm), None)
+
+    def lend_codex(self, vm):
+        """Return (name, login) of a free login now reserved for vm, or None."""
+        d = self.load()
+        for name in sorted(d["codex"]):
+            if d["codex"][name] is None:
+                with open(self.codex_path(name)) as f:
+                    text = f.read()
+                d["codex"][name] = vm
+                self.save(d)
+                return name, text
+        return None
+
+    def return_codex(self, name, text):
+        """Take a login back. Without its current text the saved copy may have
+        been superseded, so it is set aside until signed in again."""
+        d = self.load()
+        if text is None:
+            d["codex"][name] = "stale"
+        else:
+            check_codex_login(text)
+            write_private(self.codex_path(name), text)
+            d["codex"][name] = None
+        self.save(d)
+
+
+def check_codex_login(text):
+    try:
+        ok = bool(json.loads(text).get("tokens"))
+    except (ValueError, AttributeError):
+        ok = False
+    if not ok:
+        raise LabError("not a Codex subscription login (auth.json without tokens)")
+
+
+def gh(argv, data=None):
+    try:
+        p = subprocess.run(["gh"] + argv, input=data, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except FileNotFoundError:
+        raise LabError("gh is not installed on this machine")
+    if p.returncode != 0:
+        err = p.stderr.strip() or p.stdout.strip()
+        if "public_key" in err or "404" in err:
+            err = "gh may not manage SSH keys yet; run: gh auth refresh -h github.com -s admin:public_key"
+        raise LabError(err)
+    return p.stdout
+
+
+# --------------------------------------------------------------------------
+# VM setup
+# --------------------------------------------------------------------------
+
+# These run on the VM as vm_user and are safe to run again.
+VM_PATH = 'export PATH="$HOME/.local/bin:$PATH"\n'
+
+SETUP_SCRIPT = VM_PATH + r'''
+set -eu
+umask 022
+mkdir -p ~/.local/bin
+install -d -m 700 ~/.ssh ~/.codex
+if getent group docker >/dev/null; then sudo usermod -aG docker "$(id -un)"; fi
+[ -e ~/.ssh/id_ed25519 ] || ssh-keygen -q -t ed25519 -N '' -C "$(hostname)" -f ~/.ssh/id_ed25519
+touch ~/.ssh/known_hosts
+printf '%s\n' "$GITHUB_HOSTS" | while IFS= read -r l; do
+  [ -z "$l" ] || grep -qxF "$l" ~/.ssh/known_hosts || printf '%s\n' "$l" >> ~/.ssh/known_hosts
+done
+[ -z "$GIT_NAME" ] || git config --global user.name "$GIT_NAME"
+[ -z "$GIT_EMAIL" ] || git config --global user.email "$GIT_EMAIL"
+# Skips Claude's first-run sign-in screens.
+[ -e ~/.claude.json ] || (umask 077; echo '{"hasCompletedOnboarding":true}' > ~/.claude.json)
+t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
+if ! command -v claude >/dev/null; then
+  curl -fsSL https://claude.ai/install.sh -o "$t/claude.sh"; bash "$t/claude.sh"
+fi
+if ! command -v codex >/dev/null; then
+  curl -fsSL https://chatgpt.com/codex/install.sh -o "$t/codex.sh"; CODEX_NON_INTERACTIVE=1 sh "$t/codex.sh"
+fi
+'''
+
+SR_RELEASE_SCRIPT = VM_PATH + r'''
+set -eu
+t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
+cd "$t"
+base=https://github.com/cgrunewald/sr/releases/latest/download
+curl -fsSL $base/SHA256SUMS -o sums
+f=$(awk '$2 ~ /linux_amd64.tar.gz$/ {print $2}' sums | tr -d '*')
+curl -fsSLO "$base/$f"
+grep "$f\$" sums | sha256sum -c - >/dev/null
+tar -xzf "$f"
+mkdir -p ~/.local/bin
+install -m 755 "$(find . -type f -name sr | head -1)" ~/.local/bin/.sr.new
+mv ~/.local/bin/.sr.new ~/.local/bin/sr
+'''
+
+SR_UPLOAD = ("mkdir -p ~/.local/bin && cat > ~/.local/bin/.sr.new && chmod 755 ~/.local/bin/.sr.new"
+             " && mv ~/.local/bin/.sr.new ~/.local/bin/sr")
+
+# Hide logins that do not exist, so sr never picks them.
+SR_TIDY = VM_PATH + r'''
+[ -e ~/.claude/.credentials.json ] || sr remove claude default 2>/dev/null || true
+[ -e ~/.codex/auth.json ] || sr remove codex default 2>/dev/null || true
+'''
+
+
+SECRETS_DIR = "/run/lab-secrets"  # in memory, so gone after a reboot
+
+LAB_RUN = r'''#!/bin/sh
+# lab-run NAME... -- command: run one command with secrets granted by
+# "lab secrets grant" in its environment.
+usage() { echo "usage: lab-run NAME... -- command [args...]" >&2; exit 2; }
+while [ $# -gt 0 ] && [ "$1" != -- ]; do
+  case $1 in ''|[0-9]*|*[!A-Za-z0-9_]*) usage;; esac
+  f=/run/lab-secrets/$1
+  if [ ! -r "$f" ]; then
+    echo "lab-run: no secret $1 here; on your Mac run: lab secrets push $(hostname)" >&2
+    exit 1
+  fi
+  v=$(cat "$f"; printf x)  # keep trailing newlines
+  export "$1=${v%x}"
+  shift
+done
+[ $# -gt 1 ] || usage
+shift
+unset v f
+export PATH="$HOME/.local/bin:$PATH"
+exec "$@"
+'''
+
+SECRETS_PREPARE = r'''
+set -eu
+sudo install -d -m 700 -o "$(id -u)" -g "$(id -g)" /run/lab-secrets
+[ "$(stat -f -c %T /run/lab-secrets)" = tmpfs ]
+printf '%s' "$LAB_RUN" | sudo tee /usr/local/bin/.lab-run.new >/dev/null
+sudo chmod 755 /usr/local/bin/.lab-run.new
+sudo mv /usr/local/bin/.lab-run.new /usr/local/bin/lab-run
+# Drop anything no longer granted.
+for f in /run/lab-secrets/* /run/lab-secrets/.new; do
+  [ -e "$f" ] || continue
+  case " $KEEP " in *" ${f##*/} "*) ;; *) rm -f "$f";; esac
+done
+'''
+
+
+def vm_uuid(config):
+    m = re.search(r"(?:^|,)uuid=([0-9a-fA-F-]{36})(?:,|$)", str(config.get("smbios1") or ""))
+    if not m:
+        raise LabError("this VM has no UUID in its Proxmox config, so secrets cannot be tied to it")
+    return m.group(1).lower()
+
+
+def script_with(script, **env):
+    head = "".join("%s=%s\n" % (k, shlex.quote(str(v))) for k, v in env.items())
+    return head + script
+
+
+def build_sr(src):
+    src = os.path.expanduser(src)
+    with tempfile.TemporaryDirectory(prefix="lab-sr-") as d:
+        out = os.path.join(d, "sr")
+        env = dict(os.environ, GOOS="linux", GOARCH="amd64", CGO_ENABLED="0")
+        try:
+            p = subprocess.run(["go", "build", "-o", out, "."], cwd=src, env=env)
+        except OSError as e:
+            raise LabError("could not build sr from %s: %s" % (src, e))
+        if p.returncode != 0:
+            raise LabError("could not build sr from %s" % src)
+        with open(out, "rb") as f:
+            return f.read()
+
+
+# --------------------------------------------------------------------------
 # Commands
 # --------------------------------------------------------------------------
 
@@ -476,6 +924,8 @@ class Lab:
         self.verbose = verbose
         self.runner = runner or Runner(cfg, verbose)
         self._inv = None
+        self.keys = Keys()
+        self.gh = gh
 
     def inventory(self):
         if self._inv is None:
@@ -626,7 +1076,11 @@ class Lab:
         if status and all(s is not None for s in status.values()):
             raise LabError("no Proxmox nodes reachable")
         node = a.node or self.cfg.get("default_node") or self.cfg["nodes"][0]
-        tpl = int(a.template if a.template is not None else self.cfg.get("default_template", 9000))
+        if a.template is not None:
+            tpl = int(a.template)
+        else:
+            image = newest_image(vms, node)
+            tpl = int(image["vmid"] if image else self.cfg.get("default_template", 9000))
         dup = [v for v in vms if (v.get("name") or "").lower() == a.name.lower()]
         if dup:
             raise LabError("a VM named '%s' already exists: %s" % (
@@ -641,9 +1095,10 @@ class Lab:
                     vmid, clash[0].get("name"), clash[0].get("node")))
         else:
             vmid = self.next_vmid(vms)
-        tpl_vm = [v for v in vms if int(v.get("vmid")) == tpl]
+        # Separate hosts can reuse a VMID, so prefer the node's own template.
+        tpl_vm = sorted((v for v in vms if int(v.get("vmid")) == tpl), key=lambda v: v.get("node") != node)
         if not tpl_vm:
-            raise LabError("template %s not found on any reachable node" % tpl)
+            raise LabError("template %s not found; build one with: lab image build --node %s" % (tpl, node))
         if not tpl_vm[0].get("template"):
             raise LabError("VM %s (%s) is not a template" % (tpl, tpl_vm[0].get("name")))
         tpl_node = tpl_vm[0].get("node") or node
@@ -689,10 +1144,381 @@ class Lab:
         if ips:
             print("%s is up at %s" % (a.name, ips[0]))
             print("ssh %s@%s" % (self.cfg.get("vm_user") or "calvin", ips[0]))
+            if not a.no_provision:
+                return self.provision({"name": a.name, "node": node, "vmid": vmid, "status": "running",
+                                       "tags": ";".join(new_tags)}, a.sr_from)
         else:
             print("%s started, but no IP reported by the guest agent after %ss." % (a.name, a.wait))
             print("try: lab ssh %s" % a.name)
         return 0
+
+    # ---- image ----
+    def cmd_image(self, a):
+        if a.action == "ls":
+            a.all, a.tag, a.ips, a.json = True, [IMAGE_TAG], False, False
+            return self.cmd_ls(a)
+        vms, status = self.inventory()
+        node = a.node or self.cfg.get("default_node") or self.cfg["nodes"][0]
+        if status.get(node, "not in the configured nodes") is not None:
+            raise LabError("%s is not reachable: %s" % (node, status.get(node, "not in the configured nodes")))
+        used = {int(v["vmid"]) for v in vms}
+        vmid = a.vmid
+        if vmid is None:
+            vmid = next(i for i in range(9001, 100000) if i not in used)
+        elif vmid < 100 or vmid in used:
+            raise LabError("VMID %s is invalid or already used" % vmid)
+        storage = pick_storage(remote_json(self.runner, node, [
+            "pvesh", "get", "/nodes/%s/storage" % node, "--output-format", "json"]) or [], a.storage)
+        pubkeys = []
+        for path in self.cfg["ssh_pubkeys"]:
+            try:
+                with open(os.path.expanduser(path)) as f:
+                    pubkeys.append(f.read().strip())
+            except OSError as e:
+                raise LabError("could not read SSH public key: %s" % e)
+        if not pubkeys or any("PRIVATE KEY" in k for k in pubkeys):
+            raise LabError("ssh_pubkeys must list public key files")
+        name = "lab-" + time.strftime("%Y%m%d-%H%M%S")
+        eprint("building %s (%s) on %s, storage %s; this takes several minutes..." % (name, vmid, node, storage))
+        rc = self.runner.script(node, script_with(
+            IMAGE_SCRIPT, VMID=vmid, NAME=name, STORAGE=storage, DISK=normalize_disk_size(a.disk),
+            IMAGE_URL=self.cfg["image_url"], PACKAGES=",".join(self.cfg["image_packages"]),
+            NODE_MAJOR=int(self.cfg["node_major"]), CIUSER=self.cfg.get("vm_user") or "calvin",
+            PUBKEYS="\n".join(pubkeys), TAG=IMAGE_TAG, NOTE="Built by lab from " + self.cfg["image_url"]))
+        if rc != 0:
+            raise LabError("image build failed on %s (exit %s); see the output above" % (node, rc))
+        print("built %s (%s) on %s; 'lab new --node %s' now uses it" % (name, vmid, node, node))
+        return 0
+
+    # ---- keys ----
+    def cmd_keys(self, a):
+        if a.action == "ls":
+            d = self.keys.load()
+            rows = [["claude", n, "every VM"] for n in d["claude"]]
+            rows += [["codex", n, {None: "free", "stale": "needs: lab keys add codex " + n}.get(u, u)]
+                     for n, u in sorted(d["codex"].items())]
+            print(render_table(["PROVIDER", "NAME", "USED BY"], rows) if rows else
+                  "no keys yet; run: lab keys setup")
+            return 0
+        if a.action == "setup":
+            return self.setup_keys()
+        if not a.provider or (not a.name and (a.action, a.provider) != ("add", "codex")):
+            raise LabError("usage: lab keys %s claude|codex <name>" % a.action)
+        if a.name and (not ACCOUNT_RE.match(a.name) or a.name == "default"):
+            raise LabError("invalid key name '%s'" % a.name)
+        if a.action == "rm":
+            self.keys.remove(a.provider, a.name)
+            print("removed %s/%s from this Mac; VMs that already have it keep it" % (a.provider, a.name))
+        elif a.provider == "claude":
+            self.add_claude(a.name)
+        else:
+            self.add_codex(a.name)
+        return 0
+
+    def sr_accounts(self, provider):
+        """Account names sr knows on this Mac. It tracks names, not tokens."""
+        try:
+            p = subprocess.run(["sr", "status", "--cached", "--json"], text=True, stdout=subprocess.PIPE)
+            rows = json.loads(p.stdout) or []
+        except (OSError, ValueError):
+            raise LabError("could not list accounts with 'sr status'; is sr installed?")
+        return [r["account"] for r in rows if r["provider"] == provider]
+
+    def setup_keys(self):
+        """Offer a VM login for every Claude account in sr, plus a Codex one."""
+        def ask(q):
+            return input(q + " [Y/n] ").strip().lower() in ("", "y", "yes")
+        have = self.keys.load()
+        for name in self.sr_accounts("claude"):
+            # On a VM, sr reserves "default" for the CLI's own login.
+            key = "main" if name == "default" else name
+            if key in have["claude"]:
+                print("claude/%s: already set up" % key)
+            elif ask("Set up Claude account '%s' for VMs%s?" % (
+                    name, " (as 'main')" if key != name else "")):
+                self.add_claude(key)
+        if None in have["codex"].values():
+            print("codex: a login is free for the next VM")
+        elif self.sr_accounts("codex") and ask("Add a Codex login for one more VM?"):
+            self.add_codex()
+        return 0
+
+    def add_claude(self, name):
+        eprint("Approve in the browser, signed in to the Claude account you want as '%s'." % name)
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("ANTHROPIC_", "CLAUDE_CODE_"))}
+        if subprocess.run(["claude", "setup-token"], env=env).returncode != 0:
+            raise LabError("claude setup-token did not finish")
+        token = getpass.getpass("Paste the token shown above (input is hidden): ")
+        self.keys.add_claude(name, "".join(token.split()))
+        print("saved claude/%s" % name)
+
+    def add_codex(self, name=None):
+        have = self.keys.load()["codex"]
+        if name is None:
+            # Renew a stale login before adding another.
+            name = next((n for n in sorted(have) if have[n] == "stale"), None) or next(
+                n for n in ("vm-%d" % i for i in range(1, 10000)) if n not in have)
+        if have.get(name) not in (None, "stale"):
+            raise LabError("codex login '%s' is in use by a VM; pick another name" % name)
+        with tempfile.TemporaryDirectory(prefix="lab-codex-") as d:
+            env = dict(os.environ, CODEX_HOME=d)
+            env.pop("OPENAI_API_KEY", None)
+            p = subprocess.run(["codex", "login", "-c", 'cli_auth_credentials_store="file"',
+                                "--device-auth"], env=env)
+            path = os.path.join(d, "auth.json")
+            if p.returncode != 0 or not os.path.exists(path):
+                raise LabError("codex login did not finish")
+            with open(path) as f:
+                self.keys.add_codex(name, f.read())
+        print("saved codex/%s" % name)
+
+    # ---- secrets ----
+    def uuid(self, v):
+        return vm_uuid(get_config(self.runner, v["node"], v["vmid"]))
+
+    def push_secrets(self, v, uuid=None, run=None):
+        """Make the VM hold exactly the secrets it is granted."""
+        names = self.keys.granted(uuid or self.uuid(v))
+        values = {n: self.keys.secret(n) for n in names}
+        missing = [n for n in names if values[n] is None]
+        if missing:
+            raise LabError("not in the Keychain: %s; run: lab secrets set <name>" % ", ".join(missing))
+        run = run or self.connect(v)
+        run("secrets", "bash -s", script_with(SECRETS_PREPARE, KEEP=" ".join(names), LAB_RUN=LAB_RUN))
+        for n in names:
+            run("secret " + n, "umask 077 && cat > {0}/.new && mv {0}/.new {0}/{1}".format(SECRETS_DIR, n), values[n])
+        return names
+
+    def push_after_boot(self, v):
+        if not any(self.keys.load()["secrets"].values()):
+            return
+        try:
+            uuid = self.uuid(v)
+            if self.keys.granted(uuid):
+                names = self.push_secrets(dict(v, status="running"), uuid)
+                print("sent secrets: " + ", ".join(names))
+        except LabError as e:
+            eprint("lab: warning: secrets not sent (%s); run: lab secrets push %s" % (e, v.get("name")))
+
+    def cmd_secrets(self, a):
+        have = self.keys.load()["secrets"]
+        args = list(a.args)
+        if a.action == "ls":
+            rows = [[n, ", ".join(sorted(vms.values())) or "-"] for n, vms in sorted(have.items())]
+            print(render_table(["SECRET", "GRANTED TO"], rows) if rows else
+                  "no secrets yet; run: lab secrets set <NAME>")
+            return 0
+        if a.action in ("set", "rm"):
+            if len(args) != 1:
+                raise LabError("usage: lab secrets %s <NAME>" % a.action)
+            name = args[0]
+            if not SECRET_RE.match(name):
+                raise LabError("invalid secret name '%s' (use an environment variable name)" % name)
+            if a.action == "rm":
+                if name not in have:
+                    raise LabError("no secret named '%s'" % name)
+                if have[name]:
+                    raise LabError("%s is granted to %s; revoke it first" % (name, ", ".join(have[name].values())))
+                self.keys.remove_secret(name)
+                print("removed %s from the Keychain" % name)
+                return 0
+            if sys.stdin.isatty():
+                value = getpass.getpass("Value for %s (input is hidden): " % name).encode()
+            else:
+                value = sys.stdin.buffer.read()  # kept exactly, for multi-line secrets
+            self.keys.set_secret(name, value)
+            print("saved %s in the Keychain" % name)
+            if have.get(name):
+                print("%s still has the old value; run: lab secrets push <vm>" % ", ".join(have[name].values()))
+            return 0
+        if not args or (a.action == "push") != (len(args) == 1):
+            raise LabError("usage: lab secrets push <vm>  or  lab secrets grant|revoke <vm> <NAME>...")
+        v, names = self.find(args[0], a.node), args[1:]
+        for n in names:
+            if n not in have:
+                raise LabError("no secret named '%s'; run: lab secrets set %s" % (n, n))
+        uuid, running = self.uuid(v), v.get("status") == "running"
+        if a.action == "grant":
+            self.keys.grant(uuid, v["name"], names)
+        elif a.action == "revoke":
+            self.keys.revoke(uuid, names)
+        elif not running:
+            raise LabError("%s is not running" % v["name"])
+        if running:
+            sent = self.push_secrets(v, uuid)
+            print("%s now has: %s" % (v["name"], ", ".join(sent) or "no secrets"))
+        else:
+            print("saved; %s gets the change on: lab start %s" % (v["name"], v["name"]))
+        if a.action == "revoke":
+            print("anything on the VM may have copied %s; change it at its source to be sure" % ", ".join(names))
+        return 0
+
+    # ---- provision / upgrade ----
+    def connect(self, v):
+        """Return a function that runs commands on the VM, checked against the
+        host key Proxmox reads from inside it."""
+        node, vmid = v["node"], str(v["vmid"])
+        if v.get("status") != "running":
+            raise LabError("%s (%s) is not running" % (v.get("name"), vmid))
+        ips = wait_for_ip(self.runner, node, vmid)
+        if not ips:
+            raise LabError("no IP reported by the guest agent for %s" % v.get("name"))
+        # First boot replaces the host keys, so let cloud-init finish.
+        self.runner.run(node, ["qm", "guest", "exec", vmid, "--timeout", "300", "--",
+                               "cloud-init", "status", "--wait"], timeout=330)
+        res = remote_json(self.runner, node, ["qm", "guest", "exec", vmid, "--", "cat",
+                                              "/etc/ssh/ssh_host_ed25519_key.pub"])
+        parts = (res or {}).get("out-data", "").split()
+        if len(parts) < 2 or parts[0] != "ssh-ed25519":
+            raise LabError("could not read the SSH host key of %s through Proxmox" % v.get("name"))
+        host_key = " ".join(parts[:2])
+
+        def run(what, command, data=b"", **kw):
+            if isinstance(data, str):
+                data = data.encode()
+            rc, out, err = self.runner.vm(ips[0], host_key, command, data, **kw)
+            if rc != 0:
+                raise LabError("%s: %s failed (exit %s): %s" % (v.get("name"), what, rc, (err or out).strip()[-2000:]))
+            return out
+        return run
+
+    def install_sr(self, run, sr_from):
+        if sr_from:
+            run("sr install", SR_UPLOAD, build_sr(sr_from))
+        else:
+            run("sr install", "bash -s", SR_RELEASE_SCRIPT)
+
+    def github_key(self, v, run):
+        pub = " ".join(run("reading the SSH key", "cat ~/.ssh/id_ed25519.pub").split()[:2])
+        prefix = "lab/%s/%s/" % (v["node"], v["vmid"])
+        present = False
+        for k in json.loads(self.gh(["api", "--paginate", "user/keys"]) or "[]"):
+            if k["key"] == pub:
+                present = True
+            elif k["title"].startswith(prefix):  # left by an earlier VM with this ID
+                self.gh(["api", "-X", "DELETE", "user/keys/%d" % k["id"]])
+        if not present:
+            self.gh(["api", "user/keys", "--input", "-"], json.dumps({"title": prefix + v["name"], "key": pub}))
+
+    def provision(self, v, sr_from=None):
+        run = self.connect(v)
+        name, todo = v["name"], []
+
+        def step(label, fn):
+            eprint("%s: %s" % (name, label))
+            try:
+                fn()
+            except LabError as e:
+                eprint("lab: warning: %s" % e)
+                todo.append(label)
+
+        def git(key):
+            p = subprocess.run(["git", "config", "--global", key], stdout=subprocess.PIPE, text=True)
+            return p.stdout.strip()
+
+        def tools():
+            hosts = "\n".join("github.com " + k for k in json.loads(self.gh(["api", "meta"]))["ssh_keys"])
+            run("setup", "bash -s", script_with(SETUP_SCRIPT, GITHUB_HOSTS=hosts, GIT_NAME=git("user.name"),
+                                                GIT_EMAIL=git("user.email")), stream=True)
+
+        def claude():
+            names = self.keys.load()["claude"]
+            if not names:
+                raise LabError("no Claude token saved; run: lab keys setup")
+            for n in names:
+                run("Claude login", VM_PATH + "sr login claude %s --token" % shlex.quote(n),
+                    self.keys.claude_token(n))
+
+        def codex():
+            vm = "%s/%s" % (v["node"], v["vmid"])
+            leased = self.keys.codex_lease(vm)
+            if leased:
+                # The VM's copy is newer than ours. Never overwrite it.
+                if run("Codex login", "test -s ~/.codex/auth.json && echo yes || true").strip():
+                    return
+                raise LabError("codex login '%s' is missing from the VM; run: lab keys add codex <new-name>" % leased)
+            if run("Codex login", "test -s ~/.codex/auth.json && echo yes || true").strip():
+                return  # signed in by hand
+            got = self.keys.lend_codex(vm)
+            if not got:
+                raise LabError("no free Codex login; run: lab keys setup")
+            try:
+                run("Codex login", "umask 077 && mkdir -p ~/.codex && cat > ~/.codex/.auth.new"
+                                   " && mv ~/.codex/.auth.new ~/.codex/auth.json", got[1])
+            except LabError:
+                self.keys.return_codex(got[0], got[1])
+                raise
+
+        step("installing tools", tools)
+        step("installing sr", lambda: self.install_sr(run, sr_from))
+        step("adding the GitHub key", lambda: self.github_key(v, run))
+        step("adding Claude logins", claude)
+        step("adding a Codex login", codex)
+        if self.keys.granted(self.uuid(v)):
+            step("sending secrets", lambda: self.push_secrets(v, run=run))
+        step("checking sr accounts", lambda: run("sr", "bash -s", SR_TIDY))
+        tags = vm_tags(v)
+        if MANAGED_TAG not in tags:
+            check(self.runner, v["node"], set_tags_argv(v["vmid"], sorted(tags + [MANAGED_TAG])))
+        if todo:
+            eprint("%s is up but incomplete: %s. Fix the warnings above, then run: lab provision %s" % (
+                name, ", ".join(todo), name))
+            return 1
+        print("%s is ready: lab ssh %s" % (name, name))
+        return 0
+
+    def cmd_provision(self, a):
+        return self.provision(self.find(a.target, a.node), a.sr_from)
+
+    def cmd_upgrade(self, a):
+        if bool(a.target) == a.all:
+            raise LabError("give a VM or --all")
+        if a.all:
+            vms = [v for v in self.all_vms() if MANAGED_TAG in vm_tags(v) and v.get("status") == "running"
+                   and (not a.node or v.get("node") == a.node)]
+            if not vms:
+                raise LabError("no running VMs tagged " + MANAGED_TAG)
+        else:
+            vms = [self.find(a.target, a.node)]
+        failed = []
+        for v in vms:
+            eprint("== %s" % v["name"])
+            try:
+                run = self.connect(v)
+                self.install_sr(run, a.sr_from)
+                run("sr upgrade", VM_PATH + "sr upgrade", stream=True)
+            except LabError as e:
+                eprint("lab: %s" % e)
+                failed.append(v["name"])
+        if failed:
+            raise LabError("not fully upgraded: " + ", ".join(failed))
+        return 0
+
+    def reclaim(self, v):
+        """Before a VM is destroyed, take back its Codex login."""
+        name = self.keys.codex_lease("%s/%s" % (v["node"], v["vmid"]))
+        if not name:
+            return
+        text = None
+        try:
+            text = self.connect(v)("reading the Codex login", "cat ~/.codex/auth.json")
+            check_codex_login(text)
+        except LabError as e:
+            eprint("lab: warning: could not take back codex login '%s' (%s); to reuse it run: "
+                   "lab keys add codex %s" % (name, e, name))
+            text = None
+        self.keys.return_codex(name, text)
+
+    def drop_github_key(self, v):
+        if MANAGED_TAG not in vm_tags(v):
+            return
+        prefix = "lab/%s/%s/" % (v["node"], v["vmid"])
+        try:
+            for k in json.loads(self.gh(["api", "--paginate", "user/keys"]) or "[]"):
+                if k["title"].startswith(prefix):
+                    self.gh(["api", "-X", "DELETE", "user/keys/%d" % k["id"]])
+        except LabError as e:
+            eprint("lab: warning: could not remove GitHub key %s*: %s" % (prefix, e))
 
     # ---- ssh ----
     def cmd_ssh(self, a):
@@ -754,6 +1580,7 @@ class Lab:
             return 0
         check(self.runner, v["node"], ["qm", "start", str(v["vmid"])], timeout=120)
         print("started %s (%s) on %s" % (v.get("name"), v["vmid"], v["node"]))
+        self.push_after_boot(v)
         return 0
 
     def cmd_stop(self, a):
@@ -774,6 +1601,7 @@ class Lab:
         v = self.find(a.target, a.node)
         check(self.runner, v["node"], ["qm", "reboot", str(v["vmid"])], timeout=180)
         print("rebooted %s (%s) on %s" % (v.get("name"), v["vmid"], v["node"]))
+        self.push_after_boot(v)
         return 0
 
     # ---- snap ----
@@ -825,9 +1653,14 @@ class Lab:
             if ans not in ("y", "yes"):
                 print("aborted")
                 return 1
+        uuid = self.uuid(v) if any(self.keys.load()["secrets"].values()) else None
+        self.reclaim(v)
         if v.get("status") == "running":
             check(self.runner, node, ["qm", "stop", vmid], timeout=120)
         check(self.runner, node, ["qm", "destroy", vmid, "--purge"], timeout=600)
+        if uuid:
+            self.keys.revoke(uuid)
+        self.drop_github_key(v)
         print("destroyed %s" % label)
         return 0
 
@@ -869,7 +1702,7 @@ def build_parser():
     s = sub.add_parser("new", help="clone a VM from a template")
     s.add_argument("name")
     s.add_argument("--node", help="node to create on (default: default_node)")
-    s.add_argument("--template", type=int, help="template VMID (default 9000)")
+    s.add_argument("--template", type=int, help="template VMID (default: newest lab image on the node)")
     s.add_argument("--vmid", type=int, help="VMID to use (default: next free >= 100)")
     s.add_argument("--cores", type=int)
     s.add_argument("--ram", help="e.g. 8G, 8192M")
@@ -879,6 +1712,40 @@ def build_parser():
     s.add_argument("--full", action="store_true", help="full clone instead of linked clone")
     s.add_argument("--no-start", action="store_true", help="do not start after creating")
     s.add_argument("--wait", type=int, default=45, help="seconds to wait for guest IP (default 45)")
+
+    s.add_argument("--no-provision", action="store_true", help="do not install tools and keys")
+    sr_from = dict(metavar="DIR", help="build sr from this checkout instead of using the latest release")
+    s.add_argument("--sr-from", **sr_from)
+
+    s = sub.add_parser("image", help="build or list VM images: build | ls")
+    s.add_argument("action", choices=["build", "ls"])
+    s.add_argument("--node", help="node to build on (default: default_node)")
+    s.add_argument("--vmid", type=int, help="VMID to use (default: next free from 9001)")
+    s.add_argument("--storage", help="Proxmox storage (default: chosen automatically)")
+    s.add_argument("--disk", default="60G", help="disk size (default 60G)")
+
+    s = sub.add_parser("provision", help="install tools and keys on a VM; safe to run again")
+    s.add_argument("target")
+    target_opts(s)
+    s.add_argument("--sr-from", **sr_from)
+
+    s = sub.add_parser("upgrade", help="update sr and every agent CLI on a VM")
+    s.add_argument("target", nargs="?")
+    target_opts(s)
+    s.add_argument("--all", action="store_true", help="every running VM tagged " + MANAGED_TAG)
+    s.add_argument("--sr-from", **sr_from)
+
+    s = sub.add_parser("keys", help="logins that lab gives to VMs: setup | ls | add | rm")
+    s.add_argument("action", nargs="?", default="ls", choices=["ls", "setup", "add", "rm"])
+    s.add_argument("provider", nargs="?", choices=["claude", "codex"])
+    s.add_argument("name", nargs="?")
+
+    s = sub.add_parser("secrets", help="give chosen VMs secrets: set | grant | revoke | push | ls | rm",
+                       description="set NAME, rm NAME, grant VM NAME..., revoke VM NAME..., push VM. "
+                                   "On the VM: lab-run NAME... -- command")
+    s.add_argument("action", nargs="?", default="ls", choices=["ls", "set", "rm", "grant", "revoke", "push"])
+    s.add_argument("args", nargs="*", metavar="VM/NAME")
+    target_opts(s)
 
     s = sub.add_parser("ssh", help="ssh into a VM by name or VMID; remote command goes after --")
     s.add_argument("target")
