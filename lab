@@ -32,20 +32,23 @@ import concurrent.futures
 import contextlib
 import fcntl
 import getpass
+import hashlib
 import io
 import json
 import os
 import re
 import secrets
 import shlex
+import shutil
 import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import uuid
 
-VERSION = "0.2.4"
+VERSION = "0.3.0"
 
 DEFAULTS = {
     "nodes": ["pve1", "pve2", "pve3"],
@@ -127,6 +130,10 @@ def load_config(path=None, env=None):
 # SSH transport
 # --------------------------------------------------------------------------
 
+# Without these, a dropped network leaves ssh waiting forever.
+KEEPALIVE = ["-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4"]
+
+
 class Runner:
     """Runs commands on Proxmox nodes over SSH. Tests substitute a fake."""
 
@@ -144,6 +151,7 @@ class Runner:
             "ssh",
             "-o", "ConnectTimeout=%d" % int(ct),
             "-o", "BatchMode=yes",
+            *KEEPALIVE,
             self.target(node),
             remote_cmd,
         ]
@@ -173,8 +181,8 @@ class Runner:
         except subprocess.TimeoutExpired:
             return 255
 
-    def vm(self, ip, host_key, command, data=b"", timeout=900, stream=False):
-        """Run a command on a VM as vm_user, accepting only host_key.
+    def vm(self, ip, host_key, command, data=b"", timeout=900, stream=False, user=None, port=None):
+        """Run a command on a VM or machine, accepting only host_key.
 
         data goes to stdin, which keeps secrets out of process arguments.
         """
@@ -185,8 +193,8 @@ class Runner:
             cmd = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
                    "-o", "StrictHostKeyChecking=yes", "-o", "HostKeyAlias=lab-vm",
                    "-o", "UserKnownHostsFile=" + known, "-o", "GlobalKnownHostsFile=/dev/null",
-                   "-o", "ForwardAgent=no",
-                   "%s@%s" % (self.cfg.get("vm_user") or "calvin", ip), command]
+                   "-o", "ForwardAgent=no"] + KEEPALIVE + (["-p", str(port)] if port else []) + [
+                   "%s@%s" % (user or self.cfg.get("vm_user") or "calvin", ip), command]
             if self.verbose:
                 eprint("[lab] " + shlex.join(cmd))
             try:
@@ -412,7 +420,8 @@ def use_color(stream=None):
         return False
 
 
-STATUS_COLORS = {"running": "32", "stopped": "90", "paused": "33"}
+STATUS_COLORS = {"running": "32", "online": "32", "stopped": "90", "offline": "90", "paused": "33", "key changed": "31"}
+TYPE_COLORS = {"vm": "0", "machine": "34", "template": "36"}
 ANSI_RE = re.compile(r"\033\[[0-9;]*m")
 
 
@@ -683,6 +692,156 @@ class Room:
             return 0
         return max(0, min([(self.ram_limit - self.ram) // ram] * bool(ram)
                           + [(self.core_limit - self.cores) // cores] * bool(cores), default=0))
+
+
+# --------------------------------------------------------------------------
+# Machines: Linux computers that Proxmox does not manage
+# --------------------------------------------------------------------------
+
+def is_machine(v):
+    return v.get("type") == "machine"
+
+
+def kind(v):
+    return "machine" if is_machine(v) else "template" if v.get("template") else "vm"
+
+
+def ident(v):
+    """What logins are lent to. Proxmox reuses VM IDs; machine IDs are random."""
+    return "machine/" + v["id"] if is_machine(v) else "%s/%s" % (v["node"], v["vmid"])
+
+
+def posix_quote(text):
+    """Quote for a remote shell that may be fish, where a backslash is special inside ''."""
+    return "'" + "".join({"'": "'\\''", "\\": "'\\\\'"}.get(c, c) for c in text) + "'"
+
+
+def fingerprint(host_key):
+    digest = hashlib.sha256(base64.b64decode(host_key.split()[1])).digest()
+    return "SHA256:" + base64.b64encode(digest).decode().rstrip("=")
+
+
+class Machines:
+    """The list of machines, in a file because there is no Proxmox to ask."""
+
+    def __init__(self, path=None):
+        self.path = path or os.path.join(os.path.dirname(config_path()), "machines.json")
+
+    def all(self):
+        try:
+            with open(self.path) as f:
+                return [dict(m, type="machine") for m in json.load(f)]
+        except FileNotFoundError:
+            return []
+        except (OSError, ValueError, TypeError) as e:
+            raise LabError("could not read %s: %s" % (self.path, e))
+
+    def get(self, name):
+        return next((m for m in self.all() if m["name"].lower() == str(name).lower()), None)
+
+    def save(self, machine):
+        """Add a machine, or replace the one with the same ID."""
+        rest = [m for m in self.all() if m["id"] != machine["id"]]
+        write_private(self.path, json.dumps(sorted(rest + [machine], key=lambda m: m["name"]), indent=2) + "\n")
+
+    def remove(self, machine):
+        write_private(self.path, json.dumps([m for m in self.all() if m["id"] != machine["id"]], indent=2) + "\n")
+
+
+# Prints key=value lines.
+MACHINE_PROBE = r'''
+echo "system=$(uname -s)"
+echo "arch=$(uname -m)"
+echo "os=$(. /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-Linux}")"
+echo "cpus=$(nproc 2>/dev/null)"
+echo "ram_kb=$(awk '/^MemTotal/ {print $2}' /proc/meminfo)"
+echo "disk_kb=$(df -Pk "$HOME" | awk 'NR==2 {print $2}')"
+echo "uptime=$(cut -d. -f1 /proc/uptime)"
+'''
+
+# Everything goes in the home directory; nothing here uses sudo.
+MACHINE_CHECK = r'''
+export PATH="$HOME/.local/bin:$PATH"
+missing=
+for c in curl tar git gh rsync; do command -v $c >/dev/null || missing="$missing $c"; done
+echo "missing=${missing# }"
+pkgs=$missing
+if command -v pacman >/dev/null; then how="sudo pacman -S --needed"; pkgs=$(echo "$pkgs" | sed 's/ gh/ github-cli/')
+elif command -v dnf >/dev/null; then how="sudo dnf install"
+elif command -v apt-get >/dev/null; then how="sudo apt-get install"
+elif command -v zypper >/dev/null; then how="sudo zypper install"
+elif command -v apk >/dev/null; then how="sudo apk add"; pkgs=$(echo "$pkgs" | sed 's/ gh/ github-cli/')
+else how="install:"; fi
+echo "install=$how$pkgs"
+if command -v gh >/dev/null && gh auth status -h github.com >/dev/null 2>&1; then echo gh_login=yes; fi
+'''
+
+MACHINE_SHELL = r'''# Written by "lab provision". Use "command claude" to bypass sr.
+case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) export PATH="$HOME/.local/bin:$PATH";; esac
+unalias claude codex 2>/dev/null || true
+claude() { sr claude "$@"; }
+codex() { sr codex "$@"; }
+'''
+
+MACHINE_FISH = r'''# Written by "lab provision". Use "command claude" to bypass sr.
+contains $HOME/.local/bin $PATH; or set -gx PATH $HOME/.local/bin $PATH
+function claude; sr claude $argv; end
+function codex; sr codex $argv; end
+'''
+
+MACHINE_SETUP = r'''
+set -eu
+export PATH="$HOME/.local/bin:$PATH"
+umask 022
+mkdir -p ~/.local/bin ~/.config/lab
+[ -d ~/.ssh ] || install -d -m 700 ~/.ssh
+[ -d ~/.codex ] || install -d -m 700 ~/.codex
+[ -e ~/.ssh/id_ed25519 ] || ssh-keygen -q -t ed25519 -N '' -C "$(uname -n)" -f ~/.ssh/id_ed25519
+printf '%s' "$SHELL_SETUP" > ~/.config/lab/shell.sh
+line='[ ! -r ~/.config/lab/shell.sh ] || . ~/.config/lab/shell.sh'
+hook() { grep -qxF "$line" "$1" 2>/dev/null || printf '\n%s\n' "$line" >> "$1"; }
+hook ~/.bashrc
+case ${SHELL:-} in */zsh) hook ~/.zshrc;; *) [ ! -e ~/.zshrc ] || hook ~/.zshrc;; esac
+if command -v fish >/dev/null; then
+  mkdir -p ~/.config/fish/conf.d
+  printf '%s' "$FISH_SETUP" > ~/.config/fish/conf.d/lab.fish
+fi
+touch ~/.ssh/known_hosts
+printf '%s\n' "$GITHUB_HOSTS" | while IFS= read -r l; do
+  [ -z "$l" ] || grep -qxF "$l" ~/.ssh/known_hosts || printf '%s\n' "$l" >> ~/.ssh/known_hosts
+done
+if command -v git >/dev/null; then
+  [ -z "$GIT_NAME" ] || git config --global user.name >/dev/null || git config --global user.name "$GIT_NAME"
+  [ -z "$GIT_EMAIL" ] || git config --global user.email >/dev/null || git config --global user.email "$GIT_EMAIL"
+fi
+[ -e ~/.claude.json ] || (umask 077; echo '{"hasCompletedOnboarding":true}' > ~/.claude.json)
+# A tool may be on the PATH of the login shell only.
+# Only a path counts: "claude" may also be an alias, or the function above.
+have() {
+  case $(command -v $1) in /*) return 0;; esac
+  timeout 10 "${SHELL:-sh}" -lic "command -v $1" </dev/null 2>/dev/null | grep -q "^/.*/$1\$"
+}
+t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
+if ! have claude; then
+  curl -fsSL https://claude.ai/install.sh -o "$t/claude.sh"; bash "$t/claude.sh"
+fi
+if ! have codex; then
+  curl -fsSL https://chatgpt.com/codex/install.sh -o "$t/codex.sh"; CODEX_NON_INTERACTIVE=1 sh "$t/codex.sh"
+fi
+for c in claude codex; do have $c || { echo "$c did not install" >&2; exit 1; }; done
+'''
+
+# Undo the shell setup. Writing through "cat" keeps symlinked dotfiles.
+MACHINE_SHELL_UNDO = r'''
+set -eu
+line='[ ! -r ~/.config/lab/shell.sh ] || . ~/.config/lab/shell.sh'
+t=$(mktemp); trap 'rm -f "$t"' EXIT
+for f in ~/.bashrc ~/.zshrc; do
+  if grep -qxF "$line" "$f" 2>/dev/null; then grep -vxF "$line" "$f" > "$t" || true; cat "$t" > "$f"; fi
+done
+rm -f ~/.config/lab/shell.sh ~/.config/fish/conf.d/lab.fish ~/.local/bin/lab-run
+rm -rf "/run/user/$(id -u)/lab-secrets"
+'''
 
 
 def newest_image(vms, node):
@@ -959,7 +1118,8 @@ t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
 cd "$t"
 base=https://github.com/cgrunewald/sr/releases/latest/download
 curl -fsSL $base/SHA256SUMS -o sums
-f=$(awk '$2 ~ /linux_amd64.tar.gz$/ {print $2}' sums | tr -d '*')
+case $(uname -m) in x86_64) arch=amd64;; aarch64|arm64) arch=arm64;; *) echo "sr has no build for $(uname -m)" >&2; exit 1;; esac
+f=$(awk -v a="linux_$arch.tar.gz" 'index($2, a) {print $2}' sums | tr -d '*')
 curl -fsSLO "$base/$f"
 grep "$f\$" sums | sha256sum -c - >/dev/null
 tar -xzf "$f"
@@ -975,10 +1135,10 @@ SR_UPLOAD = ("mkdir -p ~/.local/bin && cat > ~/.local/bin/.sr.new && chmod 755 ~
 GH_LOGIN = ("gh auth login -h github.com -p ssh --insecure-storage --with-token"
             " && gh auth setup-git -h github.com && chmod 600 ~/.config/gh/hosts.yml")
 
-# Hide logins that do not exist, so sr never picks them.
+# Hide a Claude login that does not exist, so sr never picks it. Not Codex:
+# it has no other login to pick, and sr would not notice a later sign-in.
 SR_TIDY = VM_PATH + r'''
 [ -e ~/.claude/.credentials.json ] || sr remove claude default 2>/dev/null || true
-[ -e ~/.codex/auth.json ] || sr remove codex default 2>/dev/null || true
 '''
 
 
@@ -1109,11 +1269,266 @@ done
 '''
 
 
+# On a machine: no sudo, so the user's own in-memory directory, which only
+# outlives a logout if the user "lingers".
+MACHINE_SECRETS_DIR = "/run/user/$(id -u)/lab-secrets"
+MACHINE_SECRETS_PREPARE = r'''
+set -eu
+me=$(id -un) run=/run/user/$(id -u)
+[ -n "$KEEP" ] || { rm -rf "$run/lab-secrets"; exit 0; }
+lingers() { [ "$(loginctl show-user "$me" -p Linger --value 2>/dev/null)" = yes ]; }
+[ -d "$run" ] && [ "$(stat -f -c %T "$run")" = tmpfs ] || { echo "$run is missing, so there is no private in-memory place for secrets" >&2; exit 1; }
+lingers || loginctl --no-ask-password enable-linger 2>/dev/null </dev/null || true
+lingers || { echo "secrets would vanish at logout; on that machine run once: sudo loginctl enable-linger $me" >&2; exit 1; }
+install -d -m 700 "$run/lab-secrets"
+mkdir -p ~/.local/bin
+printf '%s' "$LAB_RUN" > ~/.local/bin/.lab-run.new
+chmod 755 ~/.local/bin/.lab-run.new
+mv ~/.local/bin/.lab-run.new ~/.local/bin/lab-run
+for f in "$run"/lab-secrets/* "$run"/lab-secrets/.new; do
+  [ -e "$f" ] || continue
+  case " $KEEP " in *" ${f##*/} "*) ;; *) rm -f "$f";; esac
+done
+'''
+
+
 def vm_uuid(config):
     m = re.search(r"(?:^|,)uuid=([0-9a-fA-F-]{36})(?:,|$)", str(config.get("smbios1") or ""))
     if not m:
         raise LabError("this VM has no UUID in its Proxmox config, so secrets cannot be tied to it")
     return m.group(1).lower()
+
+
+# --------------------------------------------------------------------------
+# Agents: claude and codex sessions that run on a VM or machine
+# --------------------------------------------------------------------------
+# Each session is a directory there:
+#   command       the agent and its options, NUL-separated
+#   dir           where it runs
+#   queue/N       prompts still to run, in order
+#   events.jsonl  what the agent printed, plus {"type":"lab.*"} lines from us
+#   pid           the process group, while it runs
+
+AGENT_HOME = "$HOME/.local/state/lab/agents"
+
+# Runs one turn per queued prompt, then exits. "send" starts it again.
+AGENT_LOOP = r'''#!/usr/bin/env bash
+# Written by "lab agent". Usage: loop <session directory>
+cd "$1" || exit 1
+# If one is already running it will see the queue; if it is just ending, take over.
+exec 9>lock; flock -w 5 9 || exit 0
+echo $$ > pid
+export PATH="$HOME/.local/bin:$PATH"
+say() { printf '%s\n' "$1" >> events.jsonl; }
+now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+mapfile -d '' -t cmd < command
+agent=${cmd[0]}; opts=("${cmd[@]:1}")
+while :; do
+  n=$(ls queue | sort -n | head -1)
+  if [ -z "$n" ]; then rm -f pid; exit 0; fi
+  mv "queue/$n" prompt
+  say "{\"type\":\"lab.turn\",\"turn\":$n,\"at\":\"$(now)\"}"
+  # The agent's own ID for this conversation; it may change from turn to turn.
+  id=$(grep -oE '"(session_id|thread_id)":"[^"]+"' events.jsonl | tail -1 | cut -d'"' -f4)
+  if [ "$agent" = claude ]; then
+    run=(sr claude "${opts[@]}" ${id:+--resume "$id"} -p --output-format stream-json --verbose)
+  else
+    run=(sr codex exec "${opts[@]}" --json ${id:+resume "$id"} -)
+  fi
+  start=$(stat -c %s stderr 2>/dev/null || echo 0)
+  (cd -- "$(cat dir)" && exec "${run[@]}") < prompt >> events.jsonl 2>> stderr 9>&-
+  code=$?
+  # One JSON string, with anything unusual left out.
+  why=
+  [ $code = 0 ] || why=$(tail -c "+$((start + 1))" stderr | tail -n 5 | tail -c 1000 | tr '\n\t"\\' "  '/" | tr -cd '[:print:]')
+  say "{\"type\":\"lab.turn_end\",\"turn\":$n,\"exit\":$code,\"at\":\"$(now)\",\"stderr\":\"$why\"}"
+done
+'''
+
+AGENT_FIND = r'''
+set -eu
+root=$HOME/.local/state/lab/agents
+d=$root/$ID
+[ -d "$d" ] || { echo "no session $ID here" >&2; exit 4; }
+'''
+
+# A new file each time, since bash reads a script as it runs. "send" does this
+# too, so that sessions started by an older lab keep working.
+AGENT_SAVE_LOOP = r'''
+printf '%s' "$LOOP" > "$d/.loop" && mv "$d/.loop" "$d/loop"
+'''
+
+# Detached with its own process group, so it outlives the connection.
+AGENT_LAUNCH = r'''
+umask "$normal"
+setsid nohup bash "$d/loop" "$d" </dev/null >/dev/null 2>&1 &
+'''
+
+AGENT_START = VM_PATH + r'''
+set -eu
+normal=$(umask)
+for c in sr "$AGENT" flock setsid; do
+  command -v $c >/dev/null || { echo "$c is not installed here; run: lab provision $WHERE" >&2; exit 1; }
+done
+case $DIR in "~/"*) DIR=$HOME/${DIR#"~/"};; "~"|"") DIR=$HOME;; /*) ;; *) DIR=$HOME/$DIR;; esac
+[ -d "$DIR" ] || { echo "no such directory: $DIR" >&2; exit 1; }
+cd -- "$DIR"
+if [ -n "$WORKTREE" ]; then
+  top=$(git rev-parse --show-toplevel 2>/dev/null) || { echo "$DIR is not in a git repository, so it cannot have a worktree" >&2; exit 1; }
+  # Beside the main checkout, even when DIR is itself a worktree.
+  main=$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")
+  tree=$main.worktrees/$WORKTREE
+  if [ -e "$tree" ]; then
+    git -C "$main" worktree list --porcelain | grep -qxF "worktree $tree" || { echo "$tree exists and is not a worktree of $main" >&2; exit 1; }
+    [ -z "$BASE" ] || { echo "worktree $WORKTREE already exists, so --base does not apply" >&2; exit 1; }
+    echo "using the existing worktree $tree" >&2
+  elif git show-ref --verify -q "refs/heads/$WORKTREE"; then
+    [ -z "$BASE" ] || { echo "branch $WORKTREE already exists, so --base does not apply" >&2; exit 1; }
+    git worktree add -q -- "$tree" "$WORKTREE" >&2
+  else
+    git worktree add -q -b "$WORKTREE" -- "$tree" ${BASE:+"$BASE"} >&2
+  fi
+  rel=${PWD#"$top"}
+  DIR=$tree; [ ! -d "$tree$rel" ] || DIR=$tree$rel
+fi
+umask 077  # prompts and output may be private
+root=$HOME/.local/state/lab/agents
+d=$root/$ID
+mkdir -p "$d/queue"
+printf '%s' "$COMMAND" | base64 -d > "$d/command"
+printf '%s\n' "$DIR" > "$d/dir"
+printf '%s\n' "$TITLE" > "$d/title"
+date +%s > "$d/created"
+: > "$d/events.jsonl"
+printf '%s' "$PROMPT" > "$d/queue/1"
+echo 1 > "$d/turns"
+''' + AGENT_SAVE_LOOP + AGENT_LAUNCH + r'''
+echo "$DIR"
+'''
+
+AGENT_SEND = AGENT_FIND + r'''
+normal=$(umask)
+umask 077
+seen=$(wc -l < "$d/events.jsonl")
+exec 8>"$d/send-lock"; flock 8
+n=$(($(cat "$d/turns") + 1))
+printf '%s' "$PROMPT" > "$d/.prompt" && mv "$d/.prompt" "$d/queue/$n"
+echo $n > "$d/turns"
+flock -u 8; exec 8>&-
+''' + AGENT_SAVE_LOOP + AGENT_LAUNCH + r'''
+echo "$n $seen"
+'''
+
+# id, state, turns, created, agent, directory, title: one session per line.
+AGENT_LIST = r'''
+root=$HOME/.local/state/lab/agents
+for d in "$root"/*/; do
+  d=${d%/}
+  [ -f "$d/title" ] || continue
+  if [ -n "$(ls "$d/queue")" ] || ! flock -n "$d/lock" true; then state=running
+  else
+    case $(grep -a '"type":"lab\.' "$d/events.jsonl" | tail -1) in
+      *'"exit":0,'*) state=done;; *lab.stopped*) state=stopped;; *) state=failed;;
+    esac
+  fi
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "${d##*/}" $state "$(cat "$d/turns")" "$(cat "$d/created")" \
+    "$(head -zn1 "$d/command" | tr -d '\0')" "$(cat "$d/dir")" "$(head -1 "$d/title" | tr '\t' ' ')"
+done
+'''
+
+# Prints events from line FROM. While following, ends once nothing is running.
+AGENT_EVENTS = AGENT_FIND + r'''
+f=$d/events.jsonl
+idle=0
+busy() {
+  if ! flock -n "$d/lock" true; then idle=0; return 0; fi
+  [ -n "$(ls "$d/queue")" ] || return 1
+  idle=$((idle + 1))  # a prompt is waiting, but nothing is running yet
+  [ $idle -lt 30 ] || { echo "a prompt is waiting but the session does not start; try: lab agent send" >&2; exit 5; }
+}
+from=$FROM
+while :; do
+  more=no; if [ "$FOLLOW" = 1 ] && busy; then more=yes; fi  # before reading, so nothing is missed
+  n=$(wc -l < "$f")  # whole lines only
+  if [ "$n" -ge "$from" ]; then sed -n "${from},${n}p" "$f"; from=$((n + 1)); fi
+  [ $more = yes ] || exit 0
+  sleep 0.5
+done
+'''
+
+AGENT_STOP = AGENT_FIND + r'''
+rm -f "$d"/queue/*
+if flock -n "$d/lock" true; then echo idle; exit 0; fi
+pid=$(cat "$d/pid")
+kill -TERM -- "-$pid" 2>/dev/null || true
+for i in $(seq 50); do if flock -n "$d/lock" true; then break; fi; sleep 0.1; done
+flock -n "$d/lock" true || kill -KILL -- "-$pid" 2>/dev/null || true
+rm -f "$d/pid"
+printf '\n{"type":"lab.stopped","at":"%s"}\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$d/events.jsonl"
+echo stopped
+'''
+
+AGENT_REMOVE = AGENT_FIND + r'''
+flock -n "$d/lock" true && [ -z "$(ls "$d/queue")" ] || { echo "it is still running; stop it first" >&2; exit 1; }
+rm -rf -- "$d"
+'''
+
+
+def agent_events(line):
+    """One line from claude or codex as [(kind, text)], the same for both."""
+    try:
+        d = json.loads(line)
+        t = d.get("type")
+    except (ValueError, AttributeError):
+        return []
+    if t == "lab.turn":
+        return [("turn", "turn %s" % d.get("turn"))]
+    if t == "lab.turn_end":
+        return [("end", "")] if d.get("exit") == 0 else [
+            ("failed", "exit %s%s" % (d.get("exit"), ": " + d["stderr"].strip() if d.get("stderr", "").strip() else ""))]
+    if t == "lab.stopped":
+        return [("stopped", "")]
+    # claude
+    if t in ("assistant", "user"):
+        content, out = (d.get("message") or {}).get("content") or [], []
+        for c in content if isinstance(content, list) else []:
+            if c.get("type") == "text" and t == "assistant" and c["text"].strip():
+                out.append(("message", c["text"]))
+            elif c.get("type") == "tool_use":
+                i = c.get("input") or {}
+                about = next((i[k] for k in ("command", "file_path", "pattern", "url", "query", "description", "prompt")
+                              if isinstance(i.get(k), str)), json.dumps(i) if i else "")
+                out.append(("tool", "%s: %s" % (c.get("name"), about)))
+            elif c.get("type") == "tool_result":
+                r = c.get("content")
+                r = r if isinstance(r, str) else "\n".join(x.get("text", "") for x in r or [] if isinstance(x, dict))
+                out.append(("tool_error" if c.get("is_error") else "tool_result", r))
+        return out
+    if t == "result":
+        failed = d.get("is_error") or d.get("subtype", "success") != "success"
+        return [("error" if failed else "result", str(d.get("result") or d.get("subtype") or ""))]
+    # codex
+    item = d.get("item") or {}
+    kind_ = item.get("type")
+    if t == "item.started" and kind_ == "command_execution":
+        return [("tool", "Bash: %s" % item.get("command"))]
+    if t == "item.completed":
+        if kind_ == "agent_message":
+            return [("message", item.get("text", ""))]
+        if kind_ == "command_execution":
+            return [("tool_error" if item.get("exit_code") else "tool_result", item.get("aggregated_output") or "")]
+        if kind_ == "file_change":
+            return [("tool", "Edit: " + ", ".join(c.get("path", "") for c in item.get("changes") or []))]
+        if kind_ == "error":
+            return [("error", item.get("message", ""))]
+        if kind_ == "tool_call" and item.get("tool") == "exec":
+            return []  # the command itself is its own event
+        if kind_ not in ("reasoning", None):
+            return [("tool", "%s: %s" % (kind_, item.get("query") or item.get("tool") or ""))]
+    if t in ("turn.failed", "error"):
+        e = d.get("error")
+        return [("error", (e.get("message") if isinstance(e, dict) else e) or d.get("message") or "")]
+    return []
 
 
 # --------------------------------------------------------------------------
@@ -1132,12 +1547,23 @@ def split_endpoint(s):
     return None, s
 
 
-def ssh_config(user, ip, host_key):
-    return ("Host lab-peer\n  HostName %s\n  User %s\n  HostKeyAlias lab-peer\n"
+def rsync_remote_path(path, version_text):
+    """Older rsyncs, like the Mac's, let the remote shell split a path at
+    spaces. Wildcards are left for it to expand."""
+    m = re.search(r"rsync\s+version v?(\d+)\.(\d+)\.(\d+)", version_text)
+    if m and "openrsync" not in version_text and tuple(map(int, m.groups())) >= (3, 2, 4):
+        return path  # escapes it itself
+    return re.sub(r"([\s'\"\\$&;()<>|`#!])", r"\\\1", path)
+
+
+def ssh_config(user, ip, host_key, port=22, name="lab-peer"):
+    """Without the name lab-peer, HostName is left to ~/.ssh/config."""
+    where = "Host %s\n" % name + ("  HostName %s\n" % ip if name == "lab-peer" else "") + "  Port %d\n" % port
+    return (where + "  User %s\n  HostKeyAlias lab-peer\n"
             "  KnownHostsCommand /bin/echo lab-peer %s\n  HostKeyAlgorithms ssh-ed25519\n"
             "  StrictHostKeyChecking yes\n  UserKnownHostsFile /dev/null\n  GlobalKnownHostsFile /dev/null\n"
-            "  BatchMode yes\n  ConnectTimeout 10\n  Compression no\n  Ciphers %s\n"
-            % (ip, user, host_key, FAST_CIPHERS))
+            "  BatchMode yes\n  ConnectTimeout 10\n  ServerAliveInterval 15\n  ServerAliveCountMax 4\n  Compression no\n  Ciphers %s\n"
+            % (user, host_key, FAST_CIPHERS))
 
 
 # Runs where files arrive. Prints the directory to open to the sender, then
@@ -1168,8 +1594,42 @@ cd
 t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
 printf '%s' "$CONFIG" > "$t/config"
 case $SRC in "~/"*) SRC=$HOME/${SRC#"~/"};; "~"|"") SRC=$HOME;; esac
-[ -e "$SRC" ] || { echo "no such file: $SRC" >&2; exit 1; }
+[ -e "$SRC" ] || { echo "no such file: $SRC" >&2; exit 3; }
 rsync -a --partial --stats -h -e "ssh -F $t/config" -- "$SRC" "lab-peer:$NAME" | grep -E "transferred file size|bytes/sec"
+'''
+
+
+# Can the sender reach the receiver itself? Prints the receiver's IP, then the
+# sender's own IP on that route. The host key proves it is the right computer.
+COPY_ROUTE = r'''
+set -eu
+export PATH="$PATH:/usr/sbin:/sbin"
+ip=$(getent ahostsv4 "$HOST" | awk 'NR==1 {print $1}'); [ -n "$ip" ]
+timeout 6 ssh-keyscan -T 3 -p "$PORT" -t ed25519 "$ip" 2>/dev/null | grep -qF " $KEY"
+echo "$ip"
+ip -4 route get "$ip" | sed -n 's/.* src \([0-9.]*\).*/\1/p'
+'''
+
+# For computers that cannot reach each other: a tar stream through the Mac,
+# unpacked beside its target so that a cut connection leaves no half files.
+COPY_PACK = r'''
+set -eu
+cd
+case $SRC in "~/"*) SRC=$HOME/${SRC#"~/"};; "~"|"") SRC=$HOME;; esac
+[ -e "$SRC" ] || { echo "no such file: $SRC" >&2; exit 3; }
+case $SRC in
+  */) cd -- "$SRC"; exec tar -cf - .;;
+  *) cd -- "$(dirname -- "$SRC")"; exec tar -cf - -- "$(basename -- "$SRC")";;
+esac
+'''
+
+COPY_UNPACK = r'''
+set -eu
+cd -- "$DIR"
+t=$(mktemp -d ./.lab-cp.XXXXXX); trap 'rm -rf "$t"' EXIT
+mkdir "$t/x"
+tar -xpf - -C "$t/x"
+if [ "$CONTENTS" = 1 ]; then cp -a -- "$t/x/." "$NAME"; else cp -a -- "$t/x/$(ls -A "$t/x")" "$NAME"; fi
 '''
 
 
@@ -1186,11 +1646,11 @@ def script_with(script, **env):
     return head + script
 
 
-def build_sr(src):
+def build_sr(src, arch="amd64"):
     src = os.path.expanduser(src)
     with tempfile.TemporaryDirectory(prefix="lab-sr-") as d:
         out = os.path.join(d, "sr")
-        env = dict(os.environ, GOOS="linux", GOARCH="amd64", CGO_ENABLED="0")
+        env = dict(os.environ, GOOS="linux", GOARCH=arch, CGO_ENABLED="0")
         try:
             p = subprocess.run(["go", "build", "-o", out, "."], cwd=src, env=env)
         except OSError as e:
@@ -1209,10 +1669,12 @@ class Lab:
     def __init__(self, cfg, runner=None, verbose=False):
         self.cfg = cfg
         self.verbose = verbose
+        self.command = None
         self.runner = runner or Runner(cfg, verbose)
         self._inv = None
         self.cache = None  # file where tab completion finds the VM list
         self.keys = Keys()
+        self.machines = Machines()
         self.gh = gh
 
     def inventory(self):
@@ -1226,10 +1688,167 @@ class Lab:
         return self.inventory()[0]
 
     def find(self, target, node=None):
+        """A VM. Commands that also work on machines use find_any."""
+        if node is None and self.machines.get(target):
+            raise LabError("%s is a machine, and this command works only with VMs%s" % (
+                target, "; to make lab forget it: lab machine rm %s" % target if self.command == "rm" else ""))
         vms, status = self.inventory()
         if not vms and status and all(s is not None for s in status.values()):
             raise LabError("no Proxmox nodes reachable")
         return resolve(vms, target, node)
+
+    def find_any(self, target, node=None):
+        """A machine, else a VM. A machine does not need Proxmox to be up."""
+        return (self.machines.get(target) if node is None else None) or self.find(target, node)
+
+    def on(self, v, ip, key, command, data=b"", **kw):
+        """Run a command on a VM or machine at a known place."""
+        if is_machine(v):
+            kw.update(user=v["user"], port=v["port"])
+            if command != "bash -s":  # the login shell may be fish
+                command = "bash -c " + posix_quote(command)
+        return self.runner.vm(ip, key, command, data, **kw)
+
+    # ---- machine ----
+    def cmd_machine(self, a):
+        if a.action == "ls":
+            return self.cmd_ls(argparse.Namespace(type="machine", all=False, tag=None, node=None, ips=False, json=False))
+        if not a.name:
+            raise LabError("usage: lab machine %s" % ("add <name> [user@host]" if a.action == "add" else "rm <name>"))
+        return self.add_machine(a) if a.action == "add" else self.remove_machine(a)
+
+    def scan_host_key(self, host, port):
+        """(key the machine shows now, keys this Mac already trusts for it)"""
+        def keys(argv):
+            p = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            return [" ".join(w[1:3]) for w in (x.split() for x in p.stdout.splitlines())
+                    if len(w) >= 3 and w[1] == "ssh-ed25519"]
+        found = keys(["ssh-keyscan", "-T", "5", "-p", str(port), "-t", "ed25519", host])
+        known = keys(["ssh-keygen", "-F", host if port == 22 else "[%s]:%d" % (host, port)])
+        return (found[0] if found else None), known
+
+    def ssh_settings(self, address):
+        """What ssh would use for this address, including ~/.ssh/config."""
+        p = subprocess.run(["ssh", "-G", "--", address], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        if p.returncode != 0:
+            raise LabError("invalid address '%s'" % address)
+        return dict(x.split(" ", 1) for x in p.stdout.splitlines() if " " in x)
+
+    def add_machine(self, a):
+        address = a.address or a.name
+        name = a.name if a.address else a.name.rpartition("@")[2].split(".")[0]
+        if not NAME_RE.match(name) or name.isdigit():
+            raise LabError("invalid machine name '%s'; use: lab machine add <name> user@host" % name)
+        if name in self.cfg["nodes"]:
+            raise LabError("%s is a Proxmox node" % name)
+        if self.machines.get(name):
+            raise LabError("there is already a machine named '%s'" % name)
+        if any((v.get("name") or "").lower() == name.lower() for v in self.all_vms()):
+            raise LabError("there is already a VM named '%s'" % name)
+        ssh = self.ssh_settings(address)
+        host, port = ssh["hostname"], a.port or int(ssh["port"])
+        key, known = self.scan_host_key(host, port)
+        if not key:
+            raise LabError("no SSH server with an ed25519 key answered at %s port %d" % (host, port))
+        same = next((m for m in self.machines.all() if m["host_key"] == key), None)
+        if same:
+            raise LabError("that is the same machine as %s" % same["name"])
+        shown = fingerprint(key)
+        if known and key not in known:
+            raise LabError("%s shows a different host key (%s) than the one this Mac trusts; if you reinstalled it, "
+                           "run: ssh-keygen -R %s" % (host, shown, host if port == 22 else "'[%s]:%d'" % (host, port)))
+        if a.fingerprint:
+            if a.fingerprint != shown:
+                raise LabError("the fingerprint is %s, not %s" % (shown, a.fingerprint))
+        elif not known:
+            print("%s shows this SSH fingerprint:\n  %s\nTo check it, run this on the machine itself:\n"
+                  "  ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub" % (host, shown))
+            if not sys.stdin.isatty():
+                raise LabError("not confirmed; pass --fingerprint %s if it is right" % shown)
+            if input("Does it match? [y/N] ").strip().lower() not in ("y", "yes"):
+                print("aborted")
+                return 1
+        m = {"id": str(uuid.uuid4()), "name": name, "type": "machine", "address": address.rpartition("@")[2],
+             "user": ssh["user"], "port": port, "host_key": key, "tags": "", "note": "", "added": []}
+        info = self.probe(m)
+        if info["status"] != "online":
+            if "denied" in info["error"].lower():
+                raise LabError("%s did not accept this Mac's SSH key; run this, then try again: ssh-copy-id -p %d %s@%s"
+                               % (name, port, m["user"], m["address"]))
+            raise LabError("could not log in to %s: %s" % (name, info["error"]))
+        if info.get("system") != "Linux":
+            raise LabError("%s runs %s; lab works with Linux machines" % (name, info.get("system")))
+        self.machines.save(m)
+        print("added %s (%s, %s cores, %s RAM)\nset up tools and logins with: lab provision %s" % (
+            name, info.get("os"), info.get("cpus"), human_bytes(info["maxmem"]), name))
+        return 0
+
+    def probe(self, m):
+        """What a machine is and whether it answers."""
+        rc, out, err = self.on(m, m["address"], m["host_key"], "bash -s", MACHINE_PROBE.encode(), timeout=8)
+        if rc != 0:
+            error = (err.strip().splitlines() or ["exit %s" % rc])[-1]
+            changed = "verification failed" in err
+            return {"status": "key changed" if changed else "offline", "error": error}
+        d = dict(x.split("=", 1) for x in out.splitlines() if "=" in x)
+        num = lambda k, by=1: int(d[k]) * by if d.get(k, "").isdigit() else None
+        return {"status": "online", "system": d.get("system"), "os": d.get("os"), "arch": d.get("arch"),
+                "cpus": num("cpus"), "maxcpu": num("cpus"), "maxmem": num("ram_kb", 1024),
+                "maxdisk": num("disk_kb", 1024), "uptime": num("uptime")}
+
+    def probed(self, machines):
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(16, len(machines)))) as ex:
+            return [dict(m, **info) for m, info in zip(machines, ex.map(self.probe, machines))]
+
+    def remove_machine(self, a):
+        m = self.machines.get(a.name)
+        if not m:
+            raise LabError("no machine named '%s'" % a.name)
+        if not a.force:
+            if not sys.stdin.isatty():
+                raise LabError("pass --force to remove %s without confirmation" % m["name"])
+            print("lab will forget %s and take back the logins and secrets it put there. "
+                  "Your files and tools stay." % m["name"])
+            if input("Continue? [y/N] ").strip().lower() not in ("y", "yes"):
+                print("aborted")
+                return 1
+        left = []
+        leased = self.keys.codex_lease(ident(m))
+        if self.probe(m)["status"] == "online":
+            run = self.connect(m)
+            undo = [("the shell setup", "bash -s", MACHINE_SHELL_UNDO)] if MANAGED_TAG in vm_tags(m) else [
+                ("secrets", "bash -s", 'rm -rf "/run/user/$(id -u)/lab-secrets" ~/.local/bin/lab-run\n')]
+            for x in m["added"]:
+                if x == "gh":
+                    undo.append(("the gh login", VM_PATH + "gh auth logout -h github.com", ""))
+                elif x.startswith("claude/"):
+                    undo.append(("Claude login " + x[7:], VM_PATH + "sr remove claude " + shlex.quote(x[7:]), ""))
+            for what, command, data in undo:
+                try:
+                    run("removing " + what, command, data)
+                except LabError as e:
+                    eprint("lab: warning: %s" % e)
+                    left.append(what)
+            if leased:
+                self.reclaim(m)
+                try:
+                    run("removing the Codex login", "rm -f ~/.codex/auth.json")
+                except LabError as e:
+                    eprint("lab: warning: %s" % e)
+                    left.append("the Codex login")
+        else:
+            if m["added"] or leased or self.keys.granted(m["id"]):
+                left.append("the logins and secrets lab put there, because it is offline")
+            if leased:
+                self.keys.return_codex(leased, None)
+                eprint("lab: warning: to reuse codex login '%s' run: lab keys add codex %s" % (leased, leased))
+        self.drop_github_key(m)
+        self.keys.revoke(m["id"])
+        self.machines.remove(m)
+        print("removed %s from lab" % m["name"])
+        if left:
+            eprint("lab: warning: still on %s: %s" % (m["name"], ", ".join(left)))
+        return 0
 
     # ---- completion ----
     def cmd_completion(self, a):
@@ -1252,10 +1871,20 @@ class Lab:
 
     # ---- ls ----
     def cmd_ls(self, a):
-        vms, status = self.inventory()
-        if status and all(s is not None for s in status.values()):
-            return 2
-        if not a.all:
+        machines = [] if a.node or a.type in ("vm", "template") else self.machines.all()
+        for t in a.tag or []:
+            machines = [m for m in machines if t.lower() in vm_tags(m)]
+        vms = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
+            probing = ex.submit(self.probed, machines)
+            if a.type != "machine":
+                vms, status = self.inventory()
+                if status and all(s is not None for s in status.values()) and not machines:
+                    return 2
+            machines = probing.result()
+        if a.type == "template":
+            vms = [v for v in vms if v.get("template")]
+        elif not a.all:
             vms = [v for v in vms if not v.get("template")]
         if a.node:
             vms = [v for v in vms if v.get("node") == a.node]
@@ -1264,49 +1893,53 @@ class Lab:
             vms = [v for v in vms if t in [x.lower() for x in vm_tags(v)]]
         vms.sort(key=lambda v: (v.get("node") or "", int(v.get("vmid"))))
         ips = fetch_ips_parallel(self.runner, vms) if a.ips else {}
+        vms += machines
 
         if a.json:
             out = []
             for v in vms:
                 d = {
-                    "vmid": v.get("vmid"), "name": v.get("name"), "node": v.get("node"),
+                    "type": kind(v), "vmid": v.get("vmid"), "name": v.get("name"), "node": v.get("node"),
                     "status": v.get("status"), "template": bool(v.get("template")),
                     "cpus": v.get("maxcpu"), "memory_bytes": v.get("maxmem"),
                     "disk_bytes": v.get("maxdisk"), "uptime": v.get("uptime"),
                     "tags": vm_tags(v),
                 }
-                if a.ips:
+                if is_machine(v):
+                    d.update(address=v["address"], user=v["user"], port=v["port"], os=v.get("os"))
+                elif a.ips:
                     d["ips"] = ips.get((v.get("node"), int(v.get("vmid"))), [])
                 out.append(d)
             print(json.dumps(out, indent=2))
             return 0
 
         c = Color(use_color())
-        headers = ["VMID", "NAME", "NODE", "STATUS", "CPU", "RAM", "DISK", "TAGS"]
+        headers = ["VMID", "NAME", "TYPE", "NODE", "STATUS", "CPU", "RAM", "DISK", "TAGS"]
         if a.ips:
             headers.append("IP")
         rows = []
         for v in vms:
-            status_ = "template" if v.get("template") else (v.get("status") or "-")
-            scode = "36" if status_ == "template" else STATUS_COLORS.get(status_, "0")
+            status_ = "-" if v.get("template") else (v.get("status") or "-")
             tags = vm_tags(v)
             row = [
-                str(v.get("vmid")),
+                str(v.get("vmid") or "-"),
                 v.get("name") or "-",
+                c(kind(v), TYPE_COLORS[kind(v)]),
                 v.get("node") or "-",
-                c(status_, scode),
+                c(status_, STATUS_COLORS.get(status_, "0")),
                 str(v.get("maxcpu") or "-"),
                 human_bytes(v.get("maxmem")),
                 human_bytes(v.get("maxdisk")),
                 c(",".join(tags), "35") if tags else "",
             ]
             if a.ips:
-                row.append(",".join(ips.get((v.get("node"), int(v.get("vmid"))), [])))
+                row.append(v["address"] if is_machine(v) else ",".join(ips.get((v.get("node"), int(v.get("vmid"))), [])))
             rows.append(row)
         if rows:
             print(render_table(headers, rows))
         else:
-            eprint("no VMs found")
+            eprint("no machines yet; add one with: lab machine add <name> [user@host]" if a.type == "machine"
+                   else "no VMs found")
         return 0
 
     # ---- info ----
@@ -1317,8 +1950,32 @@ class Lab:
         snaps.sort(key=lambda s: s.get("snaptime") or 0)
         return snaps
 
+    def machine_info(self, m, as_json):
+        m = self.probed([m])[0]
+        if as_json:
+            out = {k: m.get(k) for k in ("name", "type", "status", "error", "address", "user", "port", "os", "arch",
+                                         "cpus", "uptime")}
+            print(json.dumps(dict(out, memory_bytes=m.get("maxmem"), disk_bytes=m.get("maxdisk"), tags=vm_tags(m),
+                                  description=m["note"], fingerprint=fingerprint(m["host_key"])), indent=2))
+            return 0
+        c = Color(use_color())
+        for k, val in [
+            ("Name", m["name"]), ("Type", "machine"),
+            ("Address", "%s@%s%s" % (m["user"], m["address"], "" if m["port"] == 22 else " port %d" % m["port"])),
+            ("Status", c(m["status"], STATUS_COLORS[m["status"]]) + (": " + m["error"] if m.get("error") else "")),
+            ("Uptime", human_uptime(m.get("uptime"))),
+            ("System", "%s, %s" % (m["os"], m["arch"]) if m.get("os") else "-"),
+            ("CPU", "%s cores" % (m.get("maxcpu") or "-")), ("RAM", human_bytes(m.get("maxmem"))),
+            ("Disk", human_bytes(m.get("maxdisk"))), ("Tags", ", ".join(vm_tags(m)) or "-"),
+            ("Host key", fingerprint(m["host_key"])), ("Note", m["note"].replace("\n", "\n" + " " * 11) or "-"),
+        ]:
+            print("%-11s%s" % (k + ":", val))
+        return 0
+
     def cmd_info(self, a):
-        v = self.find(a.target, a.node)
+        v = self.find_any(a.target, a.node)
+        if is_machine(v):
+            return self.machine_info(v, a.json)
         node, vmid = v.get("node"), v.get("vmid")
         cfg = get_config(self.runner, node, vmid)
         snaps = self.snapshots(node, vmid)
@@ -1328,7 +1985,7 @@ class Lab:
         is_tpl = bool(v.get("template"))
         if a.json:
             print(json.dumps({
-                "vmid": vmid, "name": v.get("name"), "node": node, "status": v.get("status"),
+                "type": kind(v), "vmid": vmid, "name": v.get("name"), "node": node, "status": v.get("status"),
                 "template": is_tpl, "uptime": v.get("uptime"),
                 "cpus": v.get("maxcpu"), "memory_bytes": v.get("maxmem"),
                 "disk_bytes": v.get("maxdisk"), "ips": ips, "tags": tags,
@@ -1343,6 +2000,7 @@ class Lab:
         fields = [
             ("VMID", str(vmid)),
             ("Name", v.get("name") or "-"),
+            ("Type", kind(v)),
             ("Node", node),
             ("Status", c(status, scode)),
             ("Uptime", human_uptime(v.get("uptime"))),
@@ -1538,6 +2196,8 @@ class Lab:
         if dup:
             raise LabError("a VM named '%s' already exists: %s" % (
                 a.name, ", ".join("%s:%s" % (v.get("node"), v.get("vmid")) for v in dup)))
+        if self.machines.get(a.name):
+            raise LabError("there is already a machine named '%s'" % a.name)
         node = a.node or self.place(a, vms, need)
         image = None if a.template is not None else newest_image(vms, node)
         tpl = int(a.template if a.template is not None else image["vmid"] if image
@@ -1688,7 +2348,7 @@ class Lab:
     # ---- image ----
     def cmd_image(self, a):
         if a.action == "ls":
-            a.all, a.tag, a.ips, a.json = True, [IMAGE_TAG], False, False
+            a.all, a.tag, a.ips, a.json, a.type = True, [IMAGE_TAG], False, False, "template"
             return self.cmd_ls(a)
         vms, status = self.inventory()
         node = a.node or self.cfg.get("default_node") or self.cfg["nodes"][0]
@@ -1844,6 +2504,8 @@ class Lab:
 
     # ---- secrets ----
     def uuid(self, v):
+        if is_machine(v):
+            return v["id"]
         return vm_uuid(get_config(self.runner, v["node"], v["vmid"]))
 
     def push_secrets(self, v, uuid=None, run=None):
@@ -1854,9 +2516,13 @@ class Lab:
         if missing:
             raise LabError("not in the Keychain: %s; run: lab secrets set <name>" % ", ".join(missing))
         run = run or self.connect(v)
-        run("secrets", "bash -s", script_with(SECRETS_PREPARE, KEEP=" ".join(names), LAB_RUN=LAB_RUN))
+        folder, prepare = SECRETS_DIR, SECRETS_PREPARE
+        if is_machine(v):
+            folder, prepare = MACHINE_SECRETS_DIR, MACHINE_SECRETS_PREPARE
+        run("secrets", "bash -s", script_with(prepare, KEEP=" ".join(names),
+                                              LAB_RUN=LAB_RUN.replace(SECRETS_DIR, folder)))
         for n in names:
-            run("secret " + n, "umask 077 && cat > {0}/.new && mv {0}/.new {0}/{1}".format(SECRETS_DIR, n), values[n])
+            run("secret " + n, "umask 077 && cat > {0}/.new && mv {0}/.new {0}/{1}".format(folder, n), values[n])
         return names
 
     def push_after_boot(self, v):
@@ -1903,11 +2569,11 @@ class Lab:
             return 0
         if not args or (a.action == "push") != (len(args) == 1):
             raise LabError("usage: lab secrets push <vm>  or  lab secrets grant|revoke <vm> <NAME>...")
-        v, names = self.find(args[0], a.node), args[1:]
+        v, names = self.find_any(args[0], a.node), args[1:]
         for n in names:
             if n not in have:
                 raise LabError("no secret named '%s'; run: lab secrets set %s" % (n, n))
-        uuid, running = self.uuid(v), v.get("status") == "running"
+        uuid, running = self.uuid(v), is_machine(v) or v.get("status") == "running"
         if a.action == "grant":
             self.keys.grant(uuid, v["name"], names)
         elif a.action == "revoke":
@@ -1915,12 +2581,17 @@ class Lab:
         elif not running:
             raise LabError("%s is not running" % v["name"])
         if running:
-            sent = self.push_secrets(v, uuid)
+            try:
+                sent = self.push_secrets(v, uuid)
+            except LabError:
+                if a.action == "grant" and is_machine(v):  # a VM gets them when it starts; a machine would not
+                    self.keys.revoke(uuid, [n for n in names if uuid not in have[n]])
+                raise
             print("%s now has: %s" % (v["name"], ", ".join(sent) or "no secrets"))
         else:
             print("saved; %s gets the change on: lab start %s" % (v["name"], v["name"]))
         if a.action == "revoke":
-            print("anything on the VM may have copied %s; change it at its source to be sure" % ", ".join(names))
+            print("anything on it may have copied %s; change it at its source to be sure" % ", ".join(names))
         return 0
 
     # ---- provision / upgrade ----
@@ -1935,7 +2606,9 @@ class Lab:
 
     def connect(self, v):
         """Return a function that runs commands on the VM, checked against the
-        host key Proxmox reads from inside it."""
+        host key Proxmox reads from inside it, or saved for a machine."""
+        if is_machine(v):
+            return self.session(v, v["address"], v["host_key"])
         node, vmid = v["node"], str(v["vmid"])
         if v.get("status") != "running":
             raise LabError("%s (%s) is not running" % (v.get("name"), vmid))
@@ -1945,12 +2618,13 @@ class Lab:
         # First boot replaces the host keys, so let cloud-init finish.
         self.runner.run(node, ["qm", "guest", "exec", vmid, "--timeout", "300", "--",
                                "cloud-init", "status", "--wait"], timeout=330)
-        host_key = self.host_key(v)
+        return self.session(v, ips[0], self.host_key(v))
 
+    def session(self, v, ip, host_key):
         def run(what, command, data=b"", **kw):
             if isinstance(data, str):
                 data = data.encode()
-            rc, out, err = self.runner.vm(ips[0], host_key, command, data, **kw)
+            rc, out, err = self.on(v, ip, host_key, command, data, **kw)
             if rc != 0:
                 raise LabError("%s: %s failed (exit %s): %s" % (v.get("name"), what, rc, (err or out).strip()[-2000:]))
             return out
@@ -1958,13 +2632,14 @@ class Lab:
 
     def install_sr(self, run, sr_from):
         if sr_from:
-            run("sr install", SR_UPLOAD, build_sr(sr_from))
+            arch = run("checking the CPU type", "uname -m").strip()
+            run("sr install", SR_UPLOAD, build_sr(sr_from, "arm64" if arch in ("aarch64", "arm64") else "amd64"))
         else:
             run("sr install", "bash -s", SR_RELEASE_SCRIPT)
 
     def github_key(self, v, run):
         pub = " ".join(run("reading the SSH key", "cat ~/.ssh/id_ed25519.pub").split()[:2])
-        prefix = "lab/%s/%s/" % (v["node"], v["vmid"])
+        prefix = "lab/%s/" % ident(v)
         present = False
         for k in json.loads(self.gh(["api", "--paginate", "user/keys"]) or "[]"):
             if k["key"] == pub:
@@ -1974,10 +2649,7 @@ class Lab:
         if not present:
             self.gh(["api", "user/keys", "--input", "-"], json.dumps({"title": prefix + v["name"], "key": pub}))
 
-    def provision(self, v, sr_from=None):
-        run = self.connect(v)
-        name, todo = v["name"], []
-
+    def stepper(self, name, todo):
         def step(label, fn):
             eprint("%s: %s" % (name, label))
             try:
@@ -1985,15 +2657,111 @@ class Lab:
             except LabError as e:
                 eprint("lab: warning: %s" % e)
                 todo.append(label)
+        return step
 
+    def setup_values(self):
+        """GitHub's host keys and this Mac's git identity."""
         def git(key):
             p = subprocess.run(["git", "config", "--global", key], stdout=subprocess.PIPE, text=True)
             return p.stdout.strip()
+        hosts = "\n".join("github.com " + k for k in json.loads(self.gh(["api", "meta"]))["ssh_keys"])
+        return dict(GITHUB_HOSTS=hosts, GIT_NAME=git("user.name"), GIT_EMAIL=git("user.email"))
+
+    def give_codex(self, v, run):
+        leased = self.keys.codex_lease(ident(v))
+        if leased:
+            # The copy there is newer than ours. Never overwrite it.
+            if run("Codex login", "test -s ~/.codex/auth.json && echo yes || true").strip():
+                return
+            raise LabError("codex login '%s' is missing from %s; run: lab keys add codex <new-name>" % (
+                leased, v["name"]))
+        if run("Codex login", "test -s ~/.codex/auth.json && echo yes || true").strip():
+            return  # signed in by hand
+        got = self.keys.lend_codex(ident(v))
+        if not got:
+            raise LabError("no free Codex login; run: lab keys setup")
+        try:
+            run("Codex login", "umask 077 && mkdir -p ~/.codex && cat > ~/.codex/.auth.new"
+                               " && mv ~/.codex/.auth.new ~/.codex/auth.json", got[1])
+        except LabError:
+            self.keys.return_codex(got[0], got[1])
+            raise
+
+    def finish_provision(self, name, todo):
+        if todo:
+            eprint("%s is up but incomplete: %s. Fix the warnings above, then run: lab provision %s" % (
+                name, ", ".join(todo), name))
+            return 1
+        print("%s is ready: lab ssh %s" % (name, name))
+        return 0
+
+    def provision_machine(self, m, sr_from=None):
+        """Like provision, but keeps what is already there and needs no sudo."""
+        run, name, todo = self.connect(m), m["name"], []
+        step = self.stepper(name, todo)
+        has = dict(x.split("=", 1) for x in run("checking tools", "bash -s", MACHINE_CHECK).splitlines() if "=" in x)
+        missing = has.get("missing", "").split()
+        if missing:
+            eprint("lab: warning: %s is missing %s; on that machine run: %s" % (
+                name, ", ".join(missing), has.get("install", "")))
+            if {"curl", "tar"} & set(missing):
+                raise LabError("lab needs curl and tar there to install anything")
+
+        def note(what):
+            if what not in m["added"]:
+                m["added"].append(what)
+                self.machines.save(m)
+
+        def claude():
+            names = self.keys.load()["claude"]
+            if not names:
+                raise LabError("no Claude token saved; run: lab keys setup")
+            try:
+                rows = json.loads(run("sr accounts", VM_PATH + "sr status --cached --json")) or []
+            except ValueError:
+                raise LabError("could not read the accounts sr has on %s" % name)
+            there = {r["account"] for r in rows if r["provider"] == "claude"}
+            for n in names:
+                if n in there and "claude/" + n not in m["added"]:
+                    eprint("%s: keeping its own Claude login '%s'" % (name, n))
+                    continue
+                run("Claude login", VM_PATH + "sr login claude %s --token" % shlex.quote(n), self.keys.claude_token(n))
+                note("claude/" + n)
+
+        def gh_login():
+            if "gh" in missing:
+                raise LabError("gh is not installed on %s" % name)
+            if has.get("gh_login") and "gh" not in m["added"]:
+                eprint("%s: keeping its own gh login" % name)
+                return
+            run("gh login", GH_LOGIN, self.keys.github_token())
+            note("gh")
+
+        if MANAGED_TAG not in vm_tags(m):  # first, so that "machine rm" cleans up even after a failure
+            m["tags"] = ";".join(sorted(vm_tags(m) + [MANAGED_TAG]))
+            self.machines.save(m)
+        step("installing tools", lambda: run("setup", "bash -s", script_with(
+            MACHINE_SETUP, SHELL_SETUP=MACHINE_SHELL, FISH_SETUP=MACHINE_FISH, **self.setup_values()), stream=True))
+        step("installing sr", lambda: self.install_sr(run, sr_from))
+        step("adding the GitHub key", lambda: self.github_key(m, run))
+        step("signing in gh", gh_login)
+        step("adding Claude logins", claude)
+        step("adding a Codex login", lambda: self.give_codex(m, run))
+        if self.keys.granted(m["id"]):
+            step("sending secrets", lambda: self.push_secrets(m, run=run))
+        step("checking sr accounts", lambda: run("sr", "bash -s", SR_TIDY))
+        return self.finish_provision(name, todo)
+
+    def provision(self, v, sr_from=None):
+        if is_machine(v):
+            return self.provision_machine(v, sr_from)
+        run = self.connect(v)
+        name, todo = v["name"], []
+        step = self.stepper(name, todo)
 
         def tools():
-            hosts = "\n".join("github.com " + k for k in json.loads(self.gh(["api", "meta"]))["ssh_keys"])
-            run("setup", "bash -s", script_with(SETUP_SCRIPT, GITHUB_HOSTS=hosts, GIT_NAME=git("user.name"),
-                                                GIT_EMAIL=git("user.email"), SHELL_SETUP=SHELL_SETUP), stream=True)
+            run("setup", "bash -s", script_with(SETUP_SCRIPT, SHELL_SETUP=SHELL_SETUP, **self.setup_values()),
+                stream=True)
 
         def claude():
             names = self.keys.load()["claude"]
@@ -2003,44 +2771,19 @@ class Lab:
                 run("Claude login", VM_PATH + "sr login claude %s --token" % shlex.quote(n),
                     self.keys.claude_token(n))
 
-        def codex():
-            vm = "%s/%s" % (v["node"], v["vmid"])
-            leased = self.keys.codex_lease(vm)
-            if leased:
-                # The VM's copy is newer than ours. Never overwrite it.
-                if run("Codex login", "test -s ~/.codex/auth.json && echo yes || true").strip():
-                    return
-                raise LabError("codex login '%s' is missing from the VM; run: lab keys add codex <new-name>" % leased)
-            if run("Codex login", "test -s ~/.codex/auth.json && echo yes || true").strip():
-                return  # signed in by hand
-            got = self.keys.lend_codex(vm)
-            if not got:
-                raise LabError("no free Codex login; run: lab keys setup")
-            try:
-                run("Codex login", "umask 077 && mkdir -p ~/.codex && cat > ~/.codex/.auth.new"
-                                   " && mv ~/.codex/.auth.new ~/.codex/auth.json", got[1])
-            except LabError:
-                self.keys.return_codex(got[0], got[1])
-                raise
-
         step("installing tools", tools)
         step("installing sr", lambda: self.install_sr(run, sr_from))
         step("adding the GitHub key", lambda: self.github_key(v, run))
         step("signing in gh", lambda: run("gh login", GH_LOGIN, self.keys.github_token()))
         step("adding Claude logins", claude)
-        step("adding a Codex login", codex)
+        step("adding a Codex login", lambda: self.give_codex(v, run))
         if self.keys.granted(self.uuid(v)):
             step("sending secrets", lambda: self.push_secrets(v, run=run))
         step("checking sr accounts", lambda: run("sr", "bash -s", SR_TIDY))
         tags = vm_tags(v)
         if MANAGED_TAG not in tags:
             check(self.runner, v["node"], set_tags_argv(v["vmid"], sorted(tags + [MANAGED_TAG])))
-        if todo:
-            eprint("%s is up but incomplete: %s. Fix the warnings above, then run: lab provision %s" % (
-                name, ", ".join(todo), name))
-            return 1
-        print("%s is ready: lab ssh %s" % (name, name))
-        return 0
+        return self.finish_provision(name, todo)
 
     # ---- desktop ----
     def cmd_desktop(self, a):
@@ -2101,19 +2844,24 @@ class Lab:
             tunnel.wait()
         return 0
 
+    def running_with(self, tag):
+        """Running VMs, and machines, with a tag."""
+        return [v for v in self.all_vms() if v.get("status") == "running" and not v.get("template")
+                and tag in vm_tags(v)] + [m for m in self.machines.all() if tag in vm_tags(m)]
+
     def cmd_provision(self, a):
-        return self.provision(self.find(a.target, a.node), a.sr_from)
+        return self.provision(self.find_any(a.target, a.node), a.sr_from)
 
     def cmd_upgrade(self, a):
         if bool(a.target) == a.all:
-            raise LabError("give a VM or --all")
+            raise LabError("give a VM or machine, or --all")
         if a.all:
-            vms = [v for v in self.all_vms() if MANAGED_TAG in vm_tags(v) and v.get("status") == "running"
-                   and (not a.node or v.get("node") == a.node)]
+            vms = [v for v in self.running_with(MANAGED_TAG)
+                   if not a.node or v.get("node") == a.node]
             if not vms:
-                raise LabError("no running VMs tagged " + MANAGED_TAG)
+                raise LabError("no running VMs or machines tagged " + MANAGED_TAG)
         else:
-            vms = [self.find(a.target, a.node)]
+            vms = [self.find_any(a.target, a.node)]
         failed = []
         for v in vms:
             eprint("== %s" % v["name"])
@@ -2129,8 +2877,8 @@ class Lab:
         return 0
 
     def reclaim(self, v):
-        """Before a VM is destroyed, take back its Codex login."""
-        name = self.keys.codex_lease("%s/%s" % (v["node"], v["vmid"]))
+        """Before a VM or machine goes, take back its Codex login."""
+        name = self.keys.codex_lease(ident(v))
         if not name:
             return
         text = None
@@ -2146,13 +2894,237 @@ class Lab:
     def drop_github_key(self, v):
         if MANAGED_TAG not in vm_tags(v):
             return
-        prefix = "lab/%s/%s/" % (v["node"], v["vmid"])
+        prefix = "lab/%s/" % ident(v)
         try:
             for k in json.loads(self.gh(["api", "--paginate", "user/keys"]) or "[]"):
                 if k["title"].startswith(prefix):
                     self.gh(["api", "-X", "DELETE", "user/keys/%d" % k["id"]])
         except LabError as e:
             eprint("lab: warning: could not remove GitHub key %s*: %s" % (prefix, e))
+
+    # ---- agent ----
+    def cmd_agent(self, a):
+        if a.action != "start" and (a.dir or a.worktree or a.base or a.cmd):
+            raise LabError("--dir, --worktree, --base and a command after -- are for: lab agent start")
+        return getattr(self, "agent_" + a.action)(a)
+
+    def agent_run(self, v, script, what="agent", **env):
+        ip, key = self.locate(v, need_key=True)
+        rc, out, err = self.on(v, ip, key, "bash -s", script_with(script, **env).encode())
+        if rc != 0:
+            raise LabError("%s: %s" % (v["name"], (err or out).strip()[-2000:] or "%s failed (exit %s)" % (what, rc)))
+        return out
+
+    def agent_prompt(self, a):
+        text = " ".join(a.text)
+        if text == "-" or (not text and not sys.stdin.isatty()):
+            text = sys.stdin.read()
+        if not text.strip():
+            raise LabError("give a prompt, as an argument or on stdin")
+        return text
+
+    def agent_start(self, a):
+        if not a.target:
+            raise LabError('usage: lab agent start <vm or machine> "prompt" [--dir D] [--worktree NAME] '
+                           '[-- claude|codex options...]')
+        command = list(a.cmd or ["claude"])
+        if command[0] not in ("claude", "codex"):
+            raise LabError("the command after -- must start with claude or codex, not '%s'" % command[0])
+        if a.base and not a.worktree:
+            raise LabError("--base needs --worktree")
+        if a.worktree and (not re.match(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$", a.worktree) or ".." in a.worktree):
+            raise LabError("invalid worktree name '%s'" % a.worktree)
+        if a.base and a.base.startswith("-"):
+            raise LabError("invalid base '%s'" % a.base)
+        # The shell here turns ~/code into this Mac's home; it means the home there.
+        home, where = os.path.expanduser("~"), a.dir or ""
+        if where == home or where.startswith(home + "/"):
+            where = "~" + where[len(home):]
+        prompt, v = self.agent_prompt(a), self.find_any(a.target, a.node)
+        sid = secrets.token_hex(4)
+        packed = base64.b64encode(b"".join(w.encode() + b"\0" for w in command)).decode()
+        where = self.agent_run(v, AGENT_START, "start", ID=sid, AGENT=command[0], COMMAND=packed, DIR=where,
+                               WORKTREE=a.worktree or "", BASE=a.base or "", PROMPT=prompt, LOOP=AGENT_LOOP,
+                               TITLE=" ".join(prompt.split())[:200], WHERE=v["name"]).strip()
+        self.remember_agent(sid, v)
+        eprint("started %s on %s in %s\nfollow it with: lab agent events %s -f" % (command[0], v["name"], where, sid))
+        print(sid)
+        return self.show_events(v, sid, a, follow=True) if a.follow else 0
+
+    # Which VM or machine has a session. Only a shortcut: "ls" asks them all.
+    def agent_index(self):
+        return os.path.join(os.path.dirname(self.keys.root), "agents.json")
+
+    def known_agents(self):
+        try:
+            with open(self.agent_index()) as f:
+                return dict(json.load(f))
+        except (OSError, ValueError):
+            return {}
+
+    def remember_agent(self, sid, v):
+        write_private(self.agent_index(), json.dumps(dict(self.known_agents(), **{sid: v["name"]}), indent=2) + "\n")
+
+    def agents_on(self, v):
+        out = []
+        for line in self.agent_run(v, AGENT_LIST, "ls").splitlines():
+            f = line.split("\t")
+            if len(f) == 7:
+                out.append(dict(zip(("id", "state", "turns", "created", "agent", "dir", "title"), f), on=v["name"]))
+        return out
+
+    def all_agents(self, target=None, node=None):
+        places = [self.find_any(target, node)] if target else self.running_with(MANAGED_TAG)
+
+        def one(v):
+            try:
+                return self.agents_on(v)
+            except LabError as e:
+                eprint("lab: warning: %s" % e)
+                return []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(16, len(places)))) as ex:
+            found = [s for part in ex.map(one, places) for s in part]
+        return sorted(found, key=lambda s: -int(s["created"]))
+
+    def find_agent(self, a):
+        """(VM or machine, full session ID)"""
+        if not a.target or not re.match(r"^[0-9a-f]{1,8}$", a.target):
+            raise LabError("give a session ID; list them with: lab agent ls")
+        known = {i: n for i, n in self.known_agents().items() if i.startswith(a.target)}
+        if len(known) == 1:
+            (sid, name), = known.items()
+            try:
+                return self.find_any(name), sid
+            except LabError:
+                pass  # renamed or gone
+        found = [s for s in self.all_agents() if s["id"].startswith(a.target)]
+        if len(found) != 1:
+            raise LabError("%s session '%s'; list them with: lab agent ls" % ("more than one" if found else "no", a.target))
+        v = self.find_any(found[0]["on"])
+        self.remember_agent(found[0]["id"], v)
+        return v, found[0]["id"]
+
+    def agent_ls(self, a):
+        found = self.all_agents(a.target, a.node)
+        if a.json:
+            print(json.dumps([dict(s, turns=int(s["turns"]), created=int(s["created"])) for s in found], indent=2))
+            return 0
+        if not found:
+            eprint('no sessions; start one with: lab agent start <vm or machine> "prompt"')
+            return 0
+        c = Color(use_color())
+        colors = {"running": "32", "failed": "31", "stopped": "90", "done": "0"}
+        width = max(20, shutil.get_terminal_size((120, 24)).columns - 75)
+        print(render_table(["ID", "ON", "AGENT", "STATE", "TURNS", "STARTED", "DIRECTORY", "PROMPT"], [[
+            s["id"], s["on"], s["agent"], c(s["state"], colors[s["state"]]), s["turns"],
+            human_uptime(time.time() - int(s["created"])) + " ago", re.sub(r"^/home/[^/]+", "~", s["dir"]),
+            s["title"] if len(s["title"]) <= width else s["title"][:width - 3] + "..."] for s in found]))
+        return 0
+
+    def agent_events(self, a):
+        v, sid = self.find_agent(a)
+        rc = self.show_events(v, sid, a, follow=a.follow)
+        return rc if a.follow else 0
+
+    def agent_wait(self, a):
+        """Wait until the session is idle, then print only its last answer."""
+        v, sid = self.find_agent(a)
+        return self.show_events(v, sid, a, follow=True, quiet=True)
+
+    def agent_lines(self, v, sid, since, follow):
+        """(number, line) for each event after since. Reconnects while following."""
+        ip, key = self.locate(v, need_key=True)
+        failures = 0
+        while True:
+            script = script_with(AGENT_EVENTS, ID=sid, FROM=since + 1, FOLLOW=int(follow))
+            command = "bash -c " + posix_quote(script)
+            p = subprocess.Popen(["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"] + self.ssh_args(v, key)
+                                 + ["%s@%s" % (self.user(v), ip), command], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
+            try:
+                for line in p.stdout:
+                    if not line.endswith("\n"):
+                        break  # cut off mid-line; read it again
+                    since, failures = since + 1, 0
+                    yield since, line.rstrip("\n")
+                err = p.stderr.read()
+                rc = p.wait()
+            finally:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait()
+            if rc == 0:
+                return
+            failures += 1
+            if rc != 255 or not follow or failures > 20:
+                raise LabError("%s: %s" % (v["name"], err.strip() or "could not read events (exit %s)" % rc))
+            eprint("lab: connection to %s lost; reconnecting..." % v["name"])
+            time.sleep(min(30, 2 * failures))
+
+    def show_events(self, v, sid, a, follow, quiet=False):
+        """0 if the last turn worked, 1 if it failed or was stopped, 3 if it is still running."""
+        c = Color(use_color())
+        style = {"turn": "36", "tool": "33", "tool_result": "90", "tool_error": "31", "error": "31", "failed": "31",
+                 "stopped": "31"}
+        last, answer = None, ""
+        for n, line in self.agent_lines(v, sid, a.since or 0, follow):
+            if a.raw and not quiet:
+                print(line, flush=True)
+            for kind_, text in agent_events(line):
+                if kind_ in ("turn", "end", "failed", "stopped"):
+                    last = kind_
+                    answer = "" if kind_ == "turn" else answer
+                if kind_ in ("message", "result", "error", "failed"):
+                    answer = text or answer
+                if a.raw or quiet or (kind_ == "result" and not a.json):
+                    continue  # a result repeats the last message
+                if a.json:
+                    print(json.dumps({"n": n, "kind": kind_, "text": text}), flush=True)
+                    continue
+                if kind_ in ("tool_result", "tool_error"):
+                    rows = text.strip().splitlines()
+                    text = "\n".join(rows[:6] + (["... %d more lines" % (len(rows) - 6)] if len(rows) > 6 else []))
+                    if not text:
+                        continue
+                label = {"message": "", "end": "finished", "turn": "", "tool_result": "", "tool_error": ""}.get(kind_, kind_)
+                text = " ".join(x for x in (label and label + (":" if text and kind_ != "tool" else ""), text) if x)
+                if kind_ == "tool":
+                    text = "> " + text[5:]
+                elif kind_ in ("tool_result", "tool_error"):
+                    text = "  " + text.replace("\n", "\n  ")
+                elif kind_ == "turn":
+                    text = "== " + text
+                print(c(text, style[kind_]) if kind_ in style else text, flush=True)
+        if quiet:
+            if a.json:
+                print(json.dumps({"id": sid, "ok": last == "end", "state": {"end": "done"}.get(last, last), "answer": answer}))
+            elif answer:
+                print(answer)
+            if not a.json and last in ("failed", "stopped"):
+                eprint("lab: the last turn %s" % ("failed" if last == "failed" else "was stopped"))
+        return {"end": 0, "turn": 3, None: 0}.get(last, 1)
+
+    def agent_send(self, a):
+        v, sid = self.find_agent(a)
+        n, a.since = map(int, self.agent_run(v, AGENT_SEND, "send", ID=sid, PROMPT=self.agent_prompt(a),
+                                             LOOP=AGENT_LOOP).split())
+        eprint("sent to %s on %s as turn %s" % (sid, v["name"], n))
+        return self.show_events(v, sid, a, follow=True) if a.follow else 0
+
+    def agent_stop(self, a):
+        v, sid = self.find_agent(a)
+        print("stopped %s" % sid if self.agent_run(v, AGENT_STOP, "stop", ID=sid).strip() == "stopped"
+              else "%s was not running" % sid)
+        return 0
+
+    def agent_rm(self, a):
+        v, sid = self.find_agent(a)
+        self.agent_run(v, AGENT_REMOVE, "rm", ID=sid)
+        known = self.known_agents()
+        known.pop(sid, None)
+        write_private(self.agent_index(), json.dumps(known, indent=2) + "\n")
+        print("removed the record of %s; its files and worktree are still on %s" % (sid, v["name"]))
+        return 0
 
     # ---- ssh ----
     def cmd_ssh(self, a):
@@ -2163,18 +3135,18 @@ class Lab:
             argv += [self.runner.target(a.target)] + list(a.cmd or [])
             os.execvp("ssh", argv)
             return 0
-        v = self.find(a.target, a.node)
+        v = self.find_any(a.target, a.node)
         ip, key = self.locate(v)
         argv = ["ssh"]
         if key:
-            argv += self.pinned(key)
+            argv += self.ssh_args(v, key)
         else:
             eprint("lab: warning: could not read the host key through Proxmox; using ssh's own check")
         if a.cmd and sys.stdin.isatty() and sys.stdout.isatty():
             argv.append("-t")
-        argv.append("%s@%s" % (a.user or self.vm_user(), ip))
+        argv.append("%s@%s" % (a.user or self.user(v), ip))
         if a.cmd:
-            argv.append(self.vm_command(" ".join(a.cmd)))
+            argv.append(self.vm_command(" ".join(a.cmd), v))
         if self.verbose:
             eprint("[lab] exec " + shlex.join(argv))
         os.execvp("ssh", argv)
@@ -2182,8 +3154,16 @@ class Lab:
     def vm_user(self):
         return self.cfg.get("vm_user") or "calvin"
 
-    def vm_command(self, command):
-        return "[ ! -r {0} ] || . {0}; {1}".format(SHELL_FILE, command)
+    def user(self, v):
+        return v["user"] if is_machine(v) else self.vm_user()
+
+    def vm_command(self, command, v):
+        command = "[ ! -r {0} ] || . {0}; {1}".format(SHELL_FILE, command)
+        # A machine's login shell may be fish, and its PATH set in a profile.
+        return "bash -lc " + posix_quote(command) if is_machine(v) else command
+
+    def ssh_args(self, v, key):
+        return self.pinned(key) + KEEPALIVE + (["-p", str(v["port"])] if is_machine(v) else [])
 
     def pinned(self, key):
         # IPs get reused, so check the VM's own key, not known_hosts.
@@ -2192,7 +3172,9 @@ class Lab:
                 "-o", "UserKnownHostsFile=/dev/null", "-o", "GlobalKnownHostsFile=/dev/null"]
 
     def locate(self, v, need_key=False):
-        """(ip, host key) of a running VM; the key is None if unreadable."""
+        """(address, host key) of a VM or machine; a VM's key is None if unreadable."""
+        if is_machine(v):
+            return v["address"], v["host_key"]
         if v.get("status") != "running":
             raise LabError("%s (%s) is %s" % (v.get("name"), v.get("vmid"), v.get("status")))
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
@@ -2219,19 +3201,19 @@ class Lab:
             if targets:
                 raise LabError("give names, or --all/--tag, not both")
             want = [a.tag.lower()] if a.tag else [MANAGED_TAG]
-            targets = [v["name"] for v in self.all_vms() if v.get("status") == "running"
-                       and not v.get("template") and set(want) <= set(vm_tags(v))]
+            targets = [v["name"] for v in self.running_with(want[0])]
             if not targets:
-                raise LabError("no running VMs tagged " + want[0])
+                raise LabError("no running VMs or machines tagged " + want[0])
         if not targets:
-            raise LabError("give one or more VMs or nodes, or --all")
+            raise LabError("give one or more VMs, machines or nodes, or --all")
 
         def argv(name):
             if name in self.cfg["nodes"]:
                 return ["ssh", "-o", "ConnectTimeout=10", self.runner.target(name), command]
-            ip, key = self.locate(self.find(name), need_key=True)
-            return ["ssh", "-o", "ConnectTimeout=10"] + self.pinned(key) + [
-                "%s@%s" % (self.vm_user(), ip), self.vm_command(command)]
+            v = self.find_any(name)
+            ip, key = self.locate(v, need_key=True)
+            return ["ssh", "-o", "ConnectTimeout=10"] + self.ssh_args(v, key) + [
+                "%s@%s" % (self.user(v), ip), self.vm_command(command, v)]
 
         if len(targets) == 1:
             full = argv(targets[0])
@@ -2239,7 +3221,8 @@ class Lab:
                 full.insert(1, "-t")
             return subprocess.run(full).returncode
 
-        self.inventory()  # once, before the threads share it
+        if not all(t in self.cfg["nodes"] or self.machines.get(t) for t in targets):
+            self.inventory()  # once, before the threads share it
         width, lock = max(map(len, targets)), threading.Lock()
 
         def one(name):
@@ -2269,24 +3252,28 @@ class Lab:
     def cmd_cp(self, a):
         (sname, spath), (dname, dpath) = split_endpoint(a.source), split_endpoint(a.dest)
         if sname is None and dname is None:
-            raise LabError("one side must be on a VM, as in: lab cp file api-1:work/")
+            raise LabError("one side must be on a VM or machine, as in: lab cp file api-1:work/")
         for n in (sname, dname):
             if n in self.cfg["nodes"]:
-                raise LabError("lab cp works with VMs; for %s use scp or rsync" % n)
+                raise LabError("lab cp works with VMs and machines; for %s use scp or rsync" % n)
         if sname and dname:
-            return self.copy_between(self.find(sname), spath, self.find(dname), dpath)
-        v = self.find(sname or dname)
+            return self.copy_between(self.find_any(sname), spath, self.find_any(dname), dpath)
+        v = self.find_any(sname or dname)
         ip, key = self.locate(v, need_key=True)
         with tempfile.TemporaryDirectory(prefix="lab-cp-", dir="/tmp") as d:
             config = os.path.join(d, "config")
+            peer = v["address"] if is_machine(v) and ":" not in v["address"] else "lab-peer"
             with open(config, "w") as f:
-                f.write(ssh_config(self.vm_user(), ip, key) + "Host *\n  Include ~/.ssh/config\n")
-            remote = lambda p: "lab-peer:" + (p[2:] if p.startswith("~/") else "" if p == "~" else p)
+                f.write(ssh_config(self.user(v), ip, key, self.port(v), peer) + "Host *\n  Include ~/.ssh/config\n")
+            home = lambda p: p[2:] if p.startswith("~/") else "" if p == "~" else p
+            version = subprocess.run(["rsync", "--version"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                     text=True).stdout
+            remote = lambda p: peer + ":" + rsync_remote_path(home(p), version)
             if dname:
                 src, dst = spath, remote(dpath)
                 if dpath.endswith("/"):
-                    subprocess.run(["ssh", "-F", config, "lab-peer", "mkdir -p -- " + shlex.quote(
-                        remote(dpath)[len("lab-peer:"):] or ".")], check=False)
+                    subprocess.run(["ssh", "-F", config, peer, "mkdir -p -- " + shlex.quote(
+                        home(dpath) or ".")], check=False)
             else:
                 src, dst = remote(spath), dpath
             if not dname and dst.endswith("/"):
@@ -2294,34 +3281,76 @@ class Lab:
             rc = subprocess.run(["rsync", "-a", "--partial", "--progress", "-e", "ssh -F " + config,
                                  "--", src, dst]).returncode
         if rc != 0:
-            raise LabError("copy failed (rsync exit %s)" % rc)
+            raise LabError("copy failed (rsync exit %s)%s" % (
+                rc, "; is rsync installed on %s?" % v["name"] if rc in (12, 127) else ""))
         return 0
 
     def copy_between(self, src, spath, dst, dpath):
-        """Copy straight from one VM to another.
+        """Copy straight from one VM or machine to another, if they can connect.
 
         The sender gets the use of a new key, through agent forwarding, that
         can only write to the target directory. It never holds the key, and
         the receiver forgets it afterwards.
         """
-        if (src["node"], src["vmid"]) == (dst["node"], dst["vmid"]):
+        if ident(src) == ident(dst):
             raise LabError("both sides are %s; use: lab run %s -- cp ..." % (src["name"], src["name"]))
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
             (sip, skey), (dip, dkey) = ex.map(lambda v: self.locate(v, need_key=True), (src, dst))
         marker = "lab-cp-" + secrets.token_hex(8)
 
-        def at(ip, key, what, script, **env):
-            rc, out, err = self.runner.vm(ip, key, "bash -s", script_with(script, **env).encode())
+        def at(v, ip, key, what, script, **env):
+            rc, out, err = self.on(v, ip, key, "bash -s", script_with(script, **env).encode())
             if rc != 0:
                 raise LabError("%s failed: %s" % (what, (err or out).strip()))
             return out
 
-        directory, name = at(dip, dkey, "preparing the target", COPY_TARGET, DEST=dpath).splitlines()[:2]
+        directory, name = at(dst, dip, dkey, "preparing the target", COPY_TARGET, DEST=dpath).splitlines()[:2]
+        source_ip, target_ip, mixed = sip, dip, is_machine(src) or is_machine(dst)
+        relay = lambda why: self.relay(src, sip, skey, spath, dst, dip, dkey, directory, name, why)
+        if mixed:
+            # The addresses this Mac uses may mean nothing to the sender.
+            host = self.ssh_settings(dip)["hostname"] if is_machine(dst) else dip
+            try:
+                target_ip, source_ip = at(src, sip, skey, "looking for a route", COPY_ROUTE, HOST=host,
+                                          PORT=self.port(dst), KEY=dkey.split()[1]).split()
+            except (LabError, ValueError):
+                return relay("%s cannot reach %s directly" % (src["name"], dst["name"]))
+        try:
+            rc = self.copy_direct(at, src, sip, skey, spath, dst, dip, dkey, directory, name, marker,
+                                  source_ip, target_ip)
+        except LabError as e:
+            if not mixed:
+                raise
+            return relay(str(e))
+        if rc == 3 or (rc != 0 and not mixed):
+            raise LabError("copy failed (exit %s)" % rc)
+        return relay("the direct copy failed") if rc != 0 else 0
+
+    def port(self, v):
+        return v["port"] if is_machine(v) else 22
+
+    def relay(self, src, sip, skey, spath, dst, dip, dkey, directory, name, why):
+        eprint("%s; copying %s -> %s through this Mac" % (why, src["name"], dst["name"]))
+        ssh = lambda v, ip, key, script: ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"] + self.ssh_args(
+            v, key) + ["%s@%s" % (self.user(v), ip), "bash -c " + posix_quote(script)]
+        pack = subprocess.Popen(ssh(src, sip, skey, script_with(COPY_PACK, SRC=spath)), stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE)
+        unpack = subprocess.run(ssh(dst, dip, dkey, script_with(
+            COPY_UNPACK, DIR=directory, NAME=name, CONTENTS=int(spath.endswith("/")))), stdin=pack.stdout,
+            stderr=subprocess.PIPE, text=True)
+        pack.stdout.close()
+        if pack.wait() != 0:
+            raise LabError("copy failed on %s (exit %s)" % (src["name"], pack.returncode))
+        if unpack.returncode != 0:
+            raise LabError("copy failed on %s: %s" % (dst["name"], unpack.stderr.strip()))
+        return 0
+
+    def copy_direct(self, at, src, sip, skey, spath, dst, dip, dkey, directory, name, marker, source_ip, target_ip):
         with tempfile.TemporaryDirectory(prefix="lab-cp-", dir="/tmp") as d:
             key, sock = os.path.join(d, "key"), os.path.join(d, "agent")
             subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", marker, "-f", key], check=True)
             with open(key + ".pub") as f:
-                line = rrsync_line(f.read(), directory, sip, marker)
+                line = rrsync_line(f.read(), directory, source_ip, marker)
             agent = subprocess.Popen(["ssh-agent", "-D", "-a", sock], stdout=subprocess.DEVNULL,
                                      stderr=subprocess.DEVNULL)
             try:
@@ -2331,27 +3360,25 @@ class Lab:
                     time.sleep(0.05)
                 subprocess.run(["ssh-add", "-q", key], env=dict(os.environ, SSH_AUTH_SOCK=sock), check=True,
                                stderr=subprocess.DEVNULL)
-                at(dip, dkey, "allowing the copy", COPY_ALLOW, LINE=line)
+                at(dst, dip, dkey, "allowing the copy", COPY_ALLOW, LINE=line)
                 try:
                     eprint("copying %s -> %s" % (src["name"], dst["name"]))
-                    p = subprocess.run(["ssh", "-o", "ForwardAgent=" + sock] + self.pinned(skey) + [
-                        "%s@%s" % (self.vm_user(), sip), "bash -s"], text=True, input=script_with(
-                            COPY_SEND, CONFIG=ssh_config(self.vm_user(), dip, dkey), SRC=spath, NAME=name))
+                    p = subprocess.run(["ssh", "-o", "ForwardAgent=" + sock] + self.ssh_args(src, skey) + [
+                        "%s@%s" % (self.user(src), sip), "bash -s"], text=True, input=script_with(
+                            COPY_SEND, CONFIG=ssh_config(self.user(dst), target_ip, dkey, self.port(dst)), SRC=spath, NAME=name))
                 finally:
-                    at(dip, dkey, "removing the temporary key",
+                    at(dst, dip, dkey, "removing the temporary key",
                        "sed -i '/ %s$/d' ~/.ssh/authorized_keys\n" % marker)
             finally:
                 agent.terminate()
                 agent.wait()
-        if p.returncode != 0:
-            raise LabError("copy failed (exit %s)" % p.returncode)
-        return 0
+        return p.returncode
 
     # ---- tag ----
     def cmd_tag(self, a):
-        v = self.find(a.target, a.node)
+        v = self.find_any(a.target, a.node)
         node, vmid = v.get("node"), v.get("vmid")
-        cfg = get_config(self.runner, node, vmid)
+        cfg = {} if is_machine(v) else get_config(self.runner, node, vmid)
         current = vm_tags({"tags": cfg.get("tags", v.get("tags"))})
         specs = list(a.specs or [])
         if not specs and not a.clear:
@@ -2360,17 +3387,25 @@ class Lab:
         if a.clear and specs:
             raise LabError("--clear cannot be combined with tag specs")
         new = [] if a.clear else apply_tag_specs(current, specs)
-        if new != current:
+        if new != current and is_machine(v):
+            self.machines.save(dict(v, tags=";".join(new)))
+        elif new != current:
             check(self.runner, node, set_tags_argv(vmid, new))
         print(" ".join(new))
         return 0
 
     # ---- note ----
     def cmd_note(self, a):
-        v = self.find(a.target, a.node)
+        v = self.find_any(a.target, a.node)
         node, vmid = v.get("node"), v.get("vmid")
         if a.clear and a.text:
             raise LabError("--clear cannot be combined with note text")
+        if is_machine(v):
+            if a.clear or a.text:
+                self.machines.save(dict(v, note=" ".join(a.text)))
+            elif v["note"]:
+                print(v["note"])
+            return 0
         if a.clear:
             check(self.runner, node, ["qm", "set", str(vmid), "--delete", "description"])
             return 0
@@ -2493,9 +3528,9 @@ class Lab:
 def build_parser():
     p = argparse.ArgumentParser(
         prog="lab",
-        description="Manage Proxmox VMs across pve1/pve2/pve3 over SSH. "
-                    "Tags and notes are stored on the VMs themselves (Proxmox tags/description).",
-        epilog="Targets may be a VMID (101) or a VM name (claude-1, case-insensitive). "
+        description="Manage Proxmox VMs across pve1/pve2/pve3, and other Linux machines, over SSH. "
+                    "Tags and notes of VMs are stored in Proxmox; those of machines on this Mac.",
+        epilog="Targets may be a VMID (101) or the name of a VM or machine (claude-1, case-insensitive). "
                "Nodes are reached as 'ssh <node>'; set 'User root' for them in ~/.ssh/config, "
                "or pass --ssh-user root.",
     )
@@ -2508,8 +3543,9 @@ def build_parser():
     def target_opts(sp):
         sp.add_argument("--node", help="restrict target lookup to this node")
 
-    s = sub.add_parser("ls", help="list VMs")
-    s.add_argument("--tag", action="append", help="only VMs with this tag (repeatable, AND)")
+    s = sub.add_parser("ls", help="list VMs and machines")
+    s.add_argument("--type", choices=["vm", "machine", "template"], help="only this type")
+    s.add_argument("--tag", action="append", help="only those with this tag (repeatable, AND)")
     s.add_argument("--node", help="only VMs on this node")
     s.add_argument("--all", action="store_true", help="include templates")
     s.add_argument("--ips", action="store_true", help="fetch live IPv4s via guest agent")
@@ -2518,7 +3554,15 @@ def build_parser():
     s = sub.add_parser("nodes", help="show how much room each Proxmox node has")
     s.add_argument("--json", action="store_true", help="JSON output")
 
-    s = sub.add_parser("info", help="show details for one VM")
+    s = sub.add_parser("machine", help="add or remove Linux machines that are not VMs: add | ls | rm")
+    s.add_argument("action", nargs="?", default="ls", choices=["ls", "add", "rm"])
+    s.add_argument("name", nargs="?")
+    s.add_argument("address", nargs="?", help="user@host, if the name is not enough to reach it (add)")
+    s.add_argument("--port", type=int, help="SSH port (add; default 22 or ~/.ssh/config)")
+    s.add_argument("--fingerprint", help="trust this host key without asking (add)")
+    s.add_argument("--force", action="store_true", help="do not ask for confirmation (rm)")
+
+    s = sub.add_parser("info", help="show details for one VM or machine")
     s.add_argument("target")
     target_opts(s)
     s.add_argument("--json", action="store_true", help="JSON output")
@@ -2560,15 +3604,15 @@ def build_parser():
     s.add_argument("--storage", help="Proxmox storage (default: chosen automatically)")
     s.add_argument("--disk", default="60G", help="disk size (default 60G)")
 
-    s = sub.add_parser("provision", help="install tools and keys on a VM; safe to run again")
+    s = sub.add_parser("provision", help="install tools and keys on a VM or machine; safe to run again")
     s.add_argument("target")
     target_opts(s)
     s.add_argument("--sr-from", **sr_from)
 
-    s = sub.add_parser("upgrade", help="update sr and every agent CLI on a VM")
+    s = sub.add_parser("upgrade", help="update sr and every agent CLI on a VM or machine")
     s.add_argument("target", nargs="?")
     target_opts(s)
-    s.add_argument("--all", action="store_true", help="every running VM tagged " + MANAGED_TAG)
+    s.add_argument("--all", action="store_true", help="every running VM and machine tagged " + MANAGED_TAG)
     s.add_argument("--sr-from", **sr_from)
 
     s = sub.add_parser("keys", help="logins that lab gives to VMs: setup | ls | add | rm")
@@ -2576,39 +3620,56 @@ def build_parser():
     s.add_argument("provider", nargs="?", choices=["github", "claude", "codex"])
     s.add_argument("name", nargs="?")
 
-    s = sub.add_parser("secrets", help="give chosen VMs secrets: set | grant | revoke | push | ls | rm",
+    s = sub.add_parser("secrets", help="give chosen VMs or machines secrets: set | grant | revoke | push | ls | rm",
                        description="set NAME, rm NAME, grant VM NAME..., revoke VM NAME..., push VM. "
                                    "On the VM: lab-run NAME... -- command")
     s.add_argument("action", nargs="?", default="ls", choices=["ls", "set", "rm", "grant", "revoke", "push"])
     s.add_argument("args", nargs="*", metavar="VM/NAME")
     target_opts(s)
 
-    s = sub.add_parser("ssh", help="ssh into a VM (name or VMID) or a node; remote command goes after --")
+    s = sub.add_parser("ssh", help="ssh into a VM, machine or node; remote command goes after --")
     s.add_argument("target")
     target_opts(s)
     s.add_argument("--user", help="VM login user (default vm_user, calvin)")
     s.add_argument("cmd", nargs="*", help="remote command (put it after --)")
 
+    s = sub.add_parser("agent", help="run claude or codex sessions on a VM or machine: start | ls | events | send | ...",
+                       description='start <vm or machine> "prompt" [-- claude|codex options...], ls [vm or machine], '
+                                   'events <id>, send <id> "prompt", wait <id>, stop <id>, rm <id>. The session keeps '
+                                   'running without this Mac.')
+    s.add_argument("action", choices=["start", "ls", "events", "send", "wait", "stop", "rm"])
+    s.add_argument("target", nargs="?", metavar="vm|id")
+    s.add_argument("text", nargs="*", metavar="prompt")
+    s.set_defaults(cmd=None)
+    target_opts(s)
+    s.add_argument("--dir", help="directory to run in (start; default: home)")
+    s.add_argument("--worktree", metavar="NAME", help="run in a git worktree and branch of this name, made if needed (start)")
+    s.add_argument("--base", metavar="REF", help="what a new worktree branches from (start; default: HEAD)")
+    s.add_argument("-f", "--follow", action="store_true", help="show events live until it finishes (start, send, events)")
+    s.add_argument("--since", type=int, metavar="N", help="only events after number N (events)")
+    s.add_argument("--json", action="store_true", help="one JSON object per event (events), or JSON output (ls, wait)")
+    s.add_argument("--raw", action="store_true", help="the agent's own JSON events, unchanged (events)")
+
     s = sub.add_parser("desktop", help="open a VM's desktop: lab desktop <vm>; install one: lab desktop setup <vm>")
     s.add_argument("args", nargs="+", metavar="[setup] vm")
     target_opts(s)
 
-    s = sub.add_parser("run", help="run a command on VMs or nodes: lab run <name>... -- cmd")
+    s = sub.add_parser("run", help="run a command on VMs, machines or nodes: lab run <name>... -- cmd")
     s.add_argument("targets", nargs="*", metavar="name")
-    s.add_argument("--all", action="store_true", help="every running VM tagged " + MANAGED_TAG)
-    s.add_argument("--tag", help="every running VM with this tag")
+    s.add_argument("--all", action="store_true", help="every running VM and machine tagged " + MANAGED_TAG)
+    s.add_argument("--tag", help="every running VM and machine with this tag")
 
-    s = sub.add_parser("cp", help="copy files: lab cp <src> <dst>, where a VM side is name:path")
+    s = sub.add_parser("cp", help="copy files: lab cp <src> <dst>, where a VM or machine side is name:path")
     s.add_argument("source")
     s.add_argument("dest")
 
-    s = sub.add_parser("tag", help="show or change VM tags: +foo add, -foo remove, foo,bar replace")
+    s = sub.add_parser("tag", help="show or change tags: +foo add, -foo remove, foo,bar replace")
     s.add_argument("target")
     s.add_argument("specs", nargs="*", help="+foo, -foo, or foo,bar")
     target_opts(s)
     s.add_argument("--clear", action="store_true", help="remove all tags")
 
-    s = sub.add_parser("note", help="show or set the VM note (description)")
+    s = sub.add_parser("note", help="show or set the note on a VM or machine")
     s.add_argument("target")
     s.add_argument("text", nargs="*")
     target_opts(s)
@@ -2749,14 +3810,20 @@ ACTION_HELP = {
                 "push": "send a VM its secrets again"},
     "snap": {"ls": "list snapshots", "create": "take a snapshot", "rollback": "return to a snapshot",
              "rm": "delete a snapshot"},
+    "agent": {"start": "start a session", "ls": "list sessions", "events": "show what it did, or is doing (-f)",
+              "send": "give it another prompt", "wait": "wait for it, then print its answer", "stop": "stop it now",
+              "rm": "delete the record of a session"},
+    "machine": {"ls": "list machines", "add": "add a Linux machine", "rm": "forget one and take back its logins"},
     "completion": {"fish": "", "zsh": "", "bash": ""},
 }
+TYPE_HELP = {"vm": "Proxmox VMs", "machine": "other Linux machines", "template": "VM images"}
 PROVIDER_HELP = {"github": "GitHub login for git and gh", "claude": "Claude subscription login",
                  "codex": "Codex login, lent to one VM at a time"}
 REMOTE_COMMANDS = [("claude", "Claude Code, through sr"), ("codex", "Codex, through sr"), ("sr", "agent accounts"),
                    ("gh", "GitHub CLI"), ("git", ""), ("docker", ""), ("tmux", ""), ("lab-run", "use granted secrets")]
 # Values only the user can know.
-FREE_TEXT = {"ssh_user", "vmid", "name", "note", "wait", "user", "text", "desc"}
+FREE_TEXT = {"ssh_user", "vmid", "name", "note", "wait", "user", "text", "desc",
+             "address", "port", "fingerprint", "dir", "worktree", "base", "since"}
 
 LIST_DIR = r"""
 cd
@@ -2800,6 +3867,8 @@ class Completer:
         if self.cmd not in sub.choices:
             return []
         sp, rest = sub.choices[self.cmd], words[i + 1:]
+        if "--" in rest and self.cmd == "agent":
+            return self.agent_command(rest[rest.index("--") + 1:])
         if "--" in rest and self.cmd in ("ssh", "run"):
             return REMOTE_COMMANDS if rest[-1] == "--" else []
 
@@ -2856,7 +3925,7 @@ class Completer:
         fn = getattr(self, "%s_%s" % (cmd, dest), None) or getattr(self, "any_" + dest, None)
         if fn:
             return fn(cur)
-        help_ = PROVIDER_HELP if dest == "provider" else ACTION_HELP.get(cmd, {})
+        help_ = {"provider": PROVIDER_HELP, "type": TYPE_HELP}.get(dest) or ACTION_HELP.get(cmd, {})
         return [(c, help_.get(c, "")) for c in choices or []]
 
     def vms(self):
@@ -2899,9 +3968,18 @@ class Completer:
             out.append((name + suffix, ", ".join(about)))
         return sorted(out)
 
+    def machines(self, suffix=""):
+        if getattr(self, "opts", {}).get("node"):
+            return []
+        return [(m["name"] + suffix, ", ".join(["machine", "%s@%s" % (m["user"], m["address"])] + vm_tags(m)))
+                for m in self.lab.machines.all()]
+
+    def lookup(self, name):
+        return self.lab.machines.get(name) or resolve(self.vms(), name, getattr(self, "opts", {}).get("node"))
+
     def vm(self):
         try:
-            return resolve(self.vms(), self.pos[0], self.opts.get("node"))
+            return self.lookup(self.pos[0])
         except (LabError, IndexError):
             return {}
 
@@ -2915,10 +3993,10 @@ class Completer:
 
     def tags(self):
         count = {}
-        for v in self.vms():
+        for v in self.vms() + self.lab.machines.all():
             for t in vm_tags(v):
                 count[t] = count.get(t, 0) + 1
-        return [(t, "tag on %d VM%s" % (n, "" if n == 1 else "s")) for t, n in sorted(count.items())]
+        return [(t, "used %d time%s" % (n, "" if n == 1 else "s")) for t, n in sorted(count.items())]
 
     def any_target(self, cur):
         return self.pick(cur)
@@ -2953,7 +4031,32 @@ class Completer:
         return [("%dG" % n, about) for n in (60, 80, 120, 200, 500) if n << 30 > now]
 
     def info_target(self, cur):
-        return self.pick(cur, templates=True)
+        return self.pick(cur, templates=True) + self.machines()
+
+    def agent_target(self, cur):
+        if self.pos[0] == "start":
+            return self.provision_target(cur)
+        if self.pos[0] == "ls":
+            return self.provision_target(cur)
+        return [(s["id"], "%s, %s on %s: %s" % (s["state"], s["agent"], s["on"], s["title"][:60]))
+                for s in self.lab.all_agents()]
+
+    def agent_text(self, cur):
+        return [("--", "then claude or codex, with any options")] if self.pos[0] == "start" and len(self.pos) > 2 else []
+
+    @staticmethod
+    def agent_command(typed):
+        if not typed:
+            return [("claude", "Claude Code"), ("codex", "Codex")]
+        return {"claude": [("--dangerously-skip-permissions", "never ask; allow everything"),
+                           ("--permission-mode", "acceptEdits, auto, plan..."), ("--model", "model to use"),
+                           ("--allowedTools", "tools it may use without asking")],
+                "codex": [("--dangerously-bypass-approvals-and-sandbox", "never ask; allow everything"),
+                          ("--sandbox", "read-only, workspace-write or danger-full-access"), ("--model", "model to use"),
+                          ("--skip-git-repo-check", "run outside a git repository")]}.get(typed[0], [])
+
+    def machine_name(self, cur):
+        return self.machines() if self.pos[0] == "rm" else []
 
     tag_target = note_target = info_target
 
@@ -2963,10 +4066,15 @@ class Completer:
     def stop_target(self, cur):
         return self.pick(cur, status="running")
 
-    reboot_target = provision_target = upgrade_target = stop_target
+    reboot_target = stop_target
+
+    def provision_target(self, cur):
+        return self.pick(cur, status="running") + self.machines()
+
+    upgrade_target = provision_target
 
     def ssh_target(self, cur):
-        return self.pick(cur, status="running") + self.nodes()
+        return self.pick(cur, status="running") + self.machines() + self.nodes()
 
     def ssh_cmd(self, cur):
         return [("--", "then a command to run there")] if len(self.pos) == 1 else []
@@ -3034,11 +4142,11 @@ class Completer:
         if action not in ("grant", "revoke", "push"):
             return []
         if not given:
-            return self.pick(cur)
+            return self.pick(cur) + self.machines()
         if action == "push":
             return []
         # Grants are recorded by VM name as well as by its unique ID.
-        name = (resolve(self.vms(), given[0], self.opts.get("node")).get("name") or "").lower()
+        name = (self.lookup(given[0]).get("name") or "").lower()
         return [(n, "secret") for n, vms in sorted(have.items()) if n not in given
                 and (name in [x.lower() for x in vms.values()]) == (action == "revoke")]
 
@@ -3047,6 +4155,8 @@ class Completer:
 
         SSH still checks the remembered host key, so a wrong entry only fails.
         """
+        if is_machine(v):
+            return self.lab.on(v, v["address"], v["host_key"], "bash -s", script, timeout=8)[:2]
         path = self.lab.cache and os.path.join(os.path.dirname(self.lab.cache), "where.json")
         name, known = "%s/%s" % (v["node"], v["vmid"]), {}
         with contextlib.suppress(OSError, ValueError, TypeError, AttributeError):
@@ -3068,9 +4178,9 @@ class Completer:
         if name is None:
             self.files = True
             looks_local = "/" in cur or cur.startswith((".", "~"))
-            return [] if looks_local else self.pick(status="running", suffix=":")
+            return [] if looks_local else self.pick(status="running", suffix=":") + self.machines(":")
         folder, base = path[:path.rfind("/") + 1], path[path.rfind("/") + 1:]
-        rc, out = self.on_vm(resolve(self.vms(), name), script_with(LIST_DIR, DIR=folder).encode())
+        rc, out = self.on_vm(self.lookup(name), script_with(LIST_DIR, DIR=folder).encode())
         return [("%s:%s%s" % (name, folder, f), "folder" if f.endswith("/") else "file")
                 for f in (out.splitlines() if rc == 0 else [])
                 if base.startswith(".") or not f.startswith(".")]
@@ -3112,7 +4222,7 @@ def main(argv=None, runner=None):
 
     remote_cmd = None
     head = argv
-    if subcmd in ("ssh", "run") and "--" in argv[idx:]:
+    if subcmd in ("ssh", "run", "agent") and "--" in argv[idx:]:
         i = argv.index("--", idx)
         head, remote_cmd = argv[:i], argv[i + 1:]
 
@@ -3133,7 +4243,7 @@ def main(argv=None, runner=None):
         parser.print_help()
         return 0
 
-    if a.command == "run":
+    if a.command in ("run", "agent"):
         a.cmd = remote_cmd
     if a.command == "ssh":
         cmd = list(a.cmd or [])
@@ -3152,6 +4262,7 @@ def main(argv=None, runner=None):
         lab = Lab(cfg, runner=runner, verbose=a.verbose)
         lab.cache = cache_path() if runner is None else None
         try:
+            lab.command = a.command
             return getattr(lab, "cmd_" + a.command)(a) or 0
         finally:
             if lab.cache and a.command in CHANGES_VMS:

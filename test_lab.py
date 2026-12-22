@@ -112,6 +112,7 @@ class Base(unittest.TestCase):
         self.chain = FakeKeychain()
         l.keys = lab.Keys(os.path.join(self.dir, "keys"), run=self.chain)
         l.gh = self.gh
+        l.machines = lab.Machines(os.path.join(self.dir, "machines.json"))
         return l
 
     def gh(self, argv, data=None):
@@ -383,7 +384,8 @@ class CompletionTest(Base):
                         self.assertTrue(hasattr(lab.Completer, "%s_%s" % (cmd, act.dest))
                                         or hasattr(lab.Completer, "any_" + act.dest))
                     if act.choices:
-                        help_ = lab.PROVIDER_HELP if act.dest == "provider" else lab.ACTION_HELP[cmd]
+                        help_ = {"provider": lab.PROVIDER_HELP, "type": lab.TYPE_HELP}.get(
+                            act.dest) or lab.ACTION_HELP[cmd]
                         self.assertEqual(set(act.choices), set(help_))
 
     def test_commands_and_options(self):
@@ -555,6 +557,332 @@ class InventoryTest(Base):
         self.assertEqual(sorted(got), ["a", "b", "fresh"])  # pve2 gave no list of its own
         self.assertEqual((got["a"]["status"], got["a"]["maxcpu"], got["a"]["tags"]), ("running", 8, ""))
         self.assertEqual((got["fresh"]["node"], got["fresh"]["type"]), ("pve1", "qemu"))
+
+
+class MachineTest(Base):
+    KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+    PROBE = "system=Linux\narch=x86_64\nos=Arch Linux\ncpus=16\nram_kb=33554432\ndisk_kb=1048576\nuptime=60\n"
+
+    def setUp(self):
+        super().setUp()
+        self.l = self.make([vm(100, "api")])
+        self.l.scan_host_key = lambda host, port: (self.KEY, [])
+        self.l.ssh_settings = lambda address: {"hostname": "10.0.0.5", "user": "me", "port": "22"}
+        self.replies = {"system=$(uname": self.PROBE, "missing=": "missing=\n", "sr status": "[]"}
+        self.sent = []
+        self.l.runner.vm = self.remote
+
+    def remote(self, ip, key, command, data=b"", **kw):
+        self.sent.append((ip, key, command, data.decode(), kw))
+        for part, reply in self.replies.items():
+            if part in command + data.decode():
+                return reply if isinstance(reply, tuple) else (0, reply, "")
+        return 0, "ssh-ed25519 BOXKEY x\n" if "id_ed25519.pub" in command else "", ""
+
+    def add(self, name="box"):
+        self.call(self.l, "machine", "add", name, "me@box.lan", "--fingerprint", lab.fingerprint(self.KEY))
+        return self.l.machines.get(name)
+
+    def test_add(self):
+        m = self.add()
+        self.assertEqual((m["type"], m["user"], m["address"], m["port"]), ("machine", "me", "box.lan", 22))
+        self.assertEqual(os.stat(self.l.machines.path).st_mode & 0o777, 0o600)
+        ip, key, _, _, kw = self.sent[0]
+        self.assertEqual((ip, key, kw["user"], kw["port"]), ("box.lan", self.KEY, "me", 22))
+
+    def test_add_refuses(self):
+        fp = lab.fingerprint(self.KEY)
+        for argv, why in ((["pve1"], "Proxmox node"), (["api"], "a VM named"), (["7"], "invalid"),
+                          (["x", "--fingerprint", "SHA256:no"], "not SHA256:no")):
+            with self.assertRaisesRegex(lab.LabError, why):
+                self.call(self.l, "machine", "add", *argv)
+        with mock.patch("sys.stdin", io.StringIO("y\n")), self.assertRaisesRegex(lab.LabError, "not confirmed"):
+            self.call(self.l, "machine", "add", "x")
+        self.l.scan_host_key = lambda host, port: (self.KEY, ["ssh-ed25519 OTHER"])
+        with self.assertRaisesRegex(lab.LabError, "different host key"):
+            self.call(self.l, "machine", "add", "x", "--fingerprint", fp)
+        self.l.scan_host_key = lambda host, port: (self.KEY, [self.KEY])  # this Mac trusts it already
+        for reply, why in (((255, "", "me@box: Permission denied (publickey)."), "ssh-copy-id"),
+                           ("system=Darwin\n", "Darwin")):
+            self.replies["system=$(uname"] = reply
+            with self.assertRaisesRegex(lab.LabError, why):
+                self.call(self.l, "machine", "add", "x")
+        self.assertEqual(self.l.machines.all(), [])
+        self.replies["system=$(uname"] = self.PROBE
+        self.call(self.l, "machine", "add", "x")
+        with self.assertRaisesRegex(lab.LabError, "same machine as x"):
+            self.call(self.l, "machine", "add", "y")
+
+    def test_vm_commands_refuse_machines(self):
+        self.add()
+        for argv in (["rm", "box", "--force"], ["start", "box"], ["stop", "box"], ["reboot", "box"], ["snap", "box"],
+                     ["resize", "box", "--cores", "2"], ["desktop", "box"], ["desktop", "setup", "box"]):
+            with self.assertRaisesRegex(lab.LabError, "box is a machine"):
+                self.call(self.l, *argv)
+        with self.assertRaisesRegex(lab.LabError, "a machine named"):
+            self.call(self.l, "new", "box")
+        self.assertFalse([c for _, c in self.l.runner.calls if c[0] == "qm"])
+
+    def test_ls_and_info(self):
+        self.add()
+        self.call(self.l, "ls", "--json")
+        self.assertEqual([(d["name"], d["type"], d["status"]) for d in json.loads(self.out.getvalue())],
+                         [("api", "vm", "running"), ("box", "machine", "online")])
+        self.call(self.l, "ls", "--type", "vm")
+        self.assertNotIn("box", self.out.getvalue())
+        self.replies["system=$(uname"] = (255, "", "Host key verification failed.")
+        self.l.runner.calls.clear()
+        self.call(self.l, "machine")
+        self.assertIn("key changed", self.out.getvalue())
+        self.call(self.l, "info", "box")
+        self.assertIn("SHA256:", self.out.getvalue())
+        self.assertEqual(self.l.runner.calls, [])  # works while Proxmox is down
+
+    def test_tag_and_note(self):
+        self.add()
+        self.call(self.l, "tag", "box", "+gpu")
+        self.call(self.l, "note", "box", "in", "the", "closet")
+        self.call(self.l, "note", "box")
+        self.assertEqual(self.out.getvalue(), "in the closet\n")
+        self.assertEqual([v["name"] for v in self.l.running_with("gpu")], ["box"])
+
+    def test_provision_and_remove(self):
+        self.l.keys.add_claude("main", TOKEN)
+        self.l.keys.add_claude("theirs", TOKEN)
+        self.l.keys.add_github("me", GH_TOKEN)
+        self.l.keys.add_codex("vm-1", AUTH)
+        self.replies["sr status"] = json.dumps([{"provider": "claude", "account": "theirs"}])
+        m = self.add()
+        self.assertEqual(self.call(self.l, "provision", "box"), 0)
+        self.assertIn("keeping its own Claude login 'theirs'", self.err.getvalue())
+        m = self.l.machines.get("box")
+        self.assertEqual((m["added"], m["tags"]), (["gh", "claude/main"], "lab-managed"))
+        self.assertEqual(self.l.keys.codex_lease("machine/" + m["id"]), "vm-1")
+        self.assertEqual(self.gh_keys[0]["title"], "lab/machine/%s/box" % m["id"])
+        for _, _, command, data, _ in self.sent:
+            self.assertNotIn("sudo ", (command + data).replace("how=\"sudo ", "").replace("run once: sudo ", ""))
+            self.assertNotIn(TOKEN, command)
+        self.sent.clear()
+        self.replies["cat ~/.codex/auth.json"] = AUTH2
+        self.call(self.l, "machine", "rm", "box", "--force")
+        commands = " ".join(c for _, _, c, _, _ in self.sent)
+        self.assertIn("sr remove claude main", commands)
+        self.assertNotIn("theirs", commands)
+        self.assertIn("gh auth logout", commands)
+        self.assertIn("rm -f ~/.codex/auth.json", commands)
+        self.assertEqual((self.l.keys.load()["codex"], self.gh_keys, self.l.machines.all()), ({"vm-1": None}, [], []))
+
+    def test_functions_and_aliases_are_not_installed_tools(self):
+        check = lab.MACHINE_SETUP[lab.MACHINE_SETUP.index("have() {"):lab.MACHINE_SETUP.index("t=$(mktemp")]
+        fake = os.path.join(self.dir, "shell")
+        tool = os.path.join(self.dir, "tool")
+        for says, want in (("claude", 1), ("alias claude=old", 1), ("/opt/x/claude", 0), ("", 1)):
+            with open(fake, "w") as f:
+                f.write("#!/bin/sh\necho welcome\necho '%s'\n" % says)
+            os.chmod(fake, 0o755)
+            p = lab.subprocess.run(["bash", "-c", "timeout() { shift; \"$@\"; }\nclaude() { :; }\n" + check + "have claude"],
+                                   env={"PATH": "/usr/bin:/bin", "SHELL": fake})
+            self.assertEqual(p.returncode, want, says)
+
+    def test_keeps_its_own_gh_and_codex(self):
+        self.l.keys.add_github("me", GH_TOKEN)
+        self.l.keys.add_codex("vm-1", AUTH)
+        self.replies.update({"missing=": "missing=\ngh_login=yes\n", "test -s ~/.codex/auth.json": "yes\n"})
+        self.add()
+        self.call(self.l, "provision", "box")
+        self.assertEqual(self.l.machines.get("box")["added"], [])
+        self.assertEqual(self.l.keys.load()["codex"], {"vm-1": None})
+
+    def test_remove_while_offline(self):
+        self.l.keys.add_codex("vm-1", AUTH)
+        self.add()
+        self.call(self.l, "provision", "box")
+        self.replies["system=$(uname"] = (255, "", "timed out")
+        self.call(self.l, "machine", "rm", "box", "--force")
+        self.assertIn("still on box", self.err.getvalue())
+        self.assertEqual(self.l.keys.load()["codex"], {"vm-1": "stale"})
+
+    def test_undelivered_secret_is_not_granted(self):
+        self.l.keys.set_secret("A", b"1")
+        m = self.add()
+        self.call(self.l, "secrets", "grant", "box", "A")
+        self.assertIn("/run/user/$(id -u)/lab-secrets", self.sent[-1][2])
+        self.assertEqual(self.l.keys.granted(m["id"]), ["A"])
+        self.l.keys.revoke(m["id"])
+        self.replies["lingers"] = (1, "", "secrets would vanish")
+        with self.assertRaisesRegex(lab.LabError, "vanish"):
+            self.call(self.l, "secrets", "grant", "box", "A")
+        self.assertEqual(self.l.keys.granted(m["id"]), [])
+
+    def test_quoting(self):
+        text = "a'b \\ $HOME \\\\ \"x\"\n'"
+        for shell in ("sh", "bash", "zsh", "fish"):
+            if shutil.which(shell):
+                p = lab.subprocess.run([shell, "-c", "printf %s " + lab.posix_quote(text)], capture_output=True, text=True)
+                self.assertEqual(p.stdout, text, shell)
+        self.assertEqual(lab.rsync_remote_path("my dir/*.txt", "openrsync: protocol version 29"), "my\\ dir/*.txt")
+        self.assertEqual(lab.rsync_remote_path("my dir", "rsync  version 3.4.1  protocol version 32"), "my dir")
+
+    def test_copy_goes_through_the_mac_if_needed(self):
+        self.add()
+        self.replies["mktemp -d ./"] = ""
+        self.replies["case $DEST"] = "/home/me\n./\n"
+        l, relayed = self.l, []
+        l.relay = lambda *a: relayed.append(a[-1]) or 0
+        self.replies["ssh-keyscan"] = (1, "", "")
+        self.call(l, "cp", "api:x", "box:")
+        self.assertEqual(relayed, ["api cannot reach box directly"])
+        self.replies["ssh-keyscan"] = "10.0.0.5\n10.0.0.9\n"
+        for rc, want in ((0, 1), (255, 2)):
+            l.copy_direct = lambda *a, rc=rc: rc
+            self.call(l, "cp", "api:x", "box:")
+            self.assertEqual(len(relayed), want)
+        l.copy_direct = lambda *a: 3  # no such file: no point in trying again
+        with self.assertRaises(lab.LabError):
+            self.call(l, "cp", "api:x", "box:")
+        self.assertEqual(len(relayed), 2)
+
+    def test_completion(self):
+        self.add()
+        tab = lambda *words: [v for v, _ in lab.Completer(self.l).complete(list(words[:-1]), words[-1])]
+        self.assertEqual(tab("ssh", ""), ["api", "box", "pve1", "pve2"])
+        self.assertEqual(tab("rm", ""), ["api"])
+        self.assertEqual(tab("machine", "rm", ""), ["box"])
+        self.assertEqual(tab("cp", ""), ["api:", "box:"])
+        self.assertEqual(tab("ls", "--type", ""), ["vm", "machine", "template"])
+
+
+class AgentTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.l = self.make([vm(100, "api", tags="lab-managed")])
+        self.sent, self.reply = [], (0, "/home/me/app\n", "")
+        self.l.runner.vm = lambda ip, key, command, data=b"", **kw: self.sent.append(data.decode()) or self.reply
+
+    def start(self, *argv, cmd=None):
+        a = lab.build_parser().parse_args(["agent", "start", *argv])
+        a.cmd = cmd
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            self.l.cmd_agent(a)
+        return out.getvalue().strip()
+
+    def variables(self):
+        head = self.sent[-1].rsplit(lab.VM_PATH, 1)[0]
+        return dict(x.split("=", 1) for x in lab.shlex.split(head) if "=" in x)
+
+    def test_start_passes_the_command_through(self):
+        command = ["claude", "--dangerously-skip-permissions", "--model", "a b"]
+        sid = self.start("api", "fix it", "--dir", "app", "--worktree", "fix/it", cmd=command)
+        self.assertRegex(sid, "^[0-9a-f]{8}$")
+        env = self.variables()
+        self.assertEqual(lab.base64.b64decode(env["COMMAND"]).decode().split("\0")[:-1], command)
+        self.assertEqual((env["AGENT"], env["DIR"], env["WORKTREE"], env["PROMPT"]), ("claude", "app", "fix/it", "fix it"))
+        self.assertEqual(self.l.known_agents(), {sid: "api"})
+        with mock.patch("sys.stdin", io.StringIO("from stdin\n")):
+            self.start("api")
+        self.assertEqual(self.variables()["PROMPT"], "from stdin\n")
+        self.start("api", "x", "--dir", os.path.expanduser("~/code/app"))  # what an unquoted ~ becomes
+        self.assertEqual(self.variables()["DIR"], "~/code/app")
+
+    def test_main_accepts_options_after_the_dashes(self):
+        seen = []
+        with mock.patch.object(lab.Lab, "cmd_agent", lambda self, a: seen.append(a)):
+            lab.main(["agent", "start", "api", "hi", "--", "codex", "--sandbox", "x"], runner=self.l.runner)
+        self.assertEqual((seen[0].target, seen[0].text, seen[0].cmd), ("api", ["hi"], ["codex", "--sandbox", "x"]))
+
+    def test_start_refuses(self):
+        for argv, cmd, why in ((["api", "x"], ["vim"], "must start with"), (["api", "x", "--base", "main"], None, "--worktree"),
+                               (["api", "x", "--worktree", "../x"], None, "worktree name"),
+                               (["api", "x", "--worktree", "a/../../x"], None, "worktree name"),
+                               (["api", "x", "--worktree", "a", "--base=-f"], None, "base"), ([], None, "usage")):
+            with self.assertRaisesRegex(lab.LabError, why):
+                self.start(*argv, cmd=cmd)
+        self.assertEqual(self.sent, [])
+
+    def test_events_look_the_same_for_both_agents(self):
+        def kinds(*rows):
+            return [e for r in rows for e in lab.agent_events(json.dumps(r))]
+        self.assertEqual(kinds(
+            {"type": "system", "subtype": "init"},
+            {"type": "assistant", "message": {"content": [{"type": "thinking"}, {"type": "text", "text": "hi"}]}},
+            {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash", "input": {"command": "ls"}}]}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "content": [{"type": "text", "text": "a"}]}]}},
+            {"type": "result", "subtype": "success", "result": "hi"},
+            {"type": "result", "subtype": "error_max_turns", "is_error": True}),
+            [("message", "hi"), ("tool", "Bash: ls"), ("tool_result", "a"), ("result", "hi"), ("error", "error_max_turns")])
+        item = lambda t, **kw: {"type": t, "item": kw}
+        self.assertEqual(kinds(
+            {"type": "thread.started", "thread_id": "x"},
+            item("item.started", type="command_execution", command="ls"),
+            item("item.completed", type="command_execution", command="ls", aggregated_output="a", exit_code=1),
+            item("item.completed", type="tool_call", tool="exec"),
+            item("item.completed", type="agent_message", text="hi"),
+            {"type": "turn.failed", "error": {"message": "limit"}}),
+            [("tool", "Bash: ls"), ("tool_error", "a"), ("message", "hi"), ("error", "limit")])
+        self.assertEqual(lab.agent_events("not json") + lab.agent_events("[1]"), [])
+
+    def show(self, rows, *argv):
+        sid = "0123abcd"
+        self.l.remember_agent(sid, {"name": "api"})
+        self.l.agent_lines = lambda v, i, since, follow: ((n, json.dumps(r)) for n, r in enumerate(rows, 1) if n > since)
+        a = lab.build_parser().parse_args(["agent", argv[0], "0123", *argv[1:]])
+        a.cmd, self.out = None, io.StringIO()
+        with contextlib.redirect_stdout(self.out), contextlib.redirect_stderr(io.StringIO()):
+            return self.l.cmd_agent(a)
+
+    def test_exit_codes_and_answers(self):
+        turn = lambda n: {"type": "lab.turn", "turn": n}
+        end = lambda code: {"type": "lab.turn_end", "exit": code, "stderr": "boom" if code else ""}
+        say = lambda x: {"type": "assistant", "message": {"content": [{"type": "text", "text": x}]}}
+        good = [turn(1), say("first"), end(0)]
+        self.assertEqual(self.show(good, "wait"), 0)
+        self.assertEqual(self.out.getvalue(), "first\n")
+        self.assertEqual(self.show(good + [turn(2), end(1)], "wait"), 1)
+        self.assertEqual(self.out.getvalue(), "exit 1: boom\n")  # not the earlier answer
+        self.assertEqual(self.show(good + [turn(2), {"type": "lab.stopped"}], "wait"), 1)
+        self.assertEqual(self.show(good + [turn(2)], "events"), 0)
+        self.show(good, "events", "--json", "--since", "1")
+        self.assertEqual([json.loads(x) for x in self.out.getvalue().splitlines()],
+                         [{"n": 2, "kind": "message", "text": "first"}, {"n": 3, "kind": "end", "text": ""}])
+
+    def test_following_survives_a_lost_connection(self):
+        started = []
+
+        def popen(argv, **kw):
+            started.append(argv[-1])
+            text, rc = [("one\ntwo\ncut o", 255), ("cut off\n", 0)][len(started) - 1]
+            return mock.Mock(stdout=io.StringIO(text), stderr=io.StringIO(""), **{
+                "wait.return_value": rc, "poll.return_value": rc})
+        with mock.patch.object(lab.subprocess, "Popen", popen), mock.patch.object(lab.time, "sleep"), \
+                contextlib.redirect_stderr(io.StringIO()):
+            got = list(self.l.agent_lines(self.l.find("api"), "0123abcd", 0, True))
+        self.assertEqual(got, [(1, "one"), (2, "two"), (3, "cut off")])
+        self.assertIn("FROM=3", started[1])
+
+    def test_ls_and_lookup(self):
+        self.reply = (0, "0123abcd\tdone\t2\t1700000000\tcodex\t/home/me/app\tfix it\n", "")
+        self.assertEqual(self.call(self.l, "agent", "ls", "--json"), 0)
+        d = json.loads(self.out.getvalue())[0]
+        self.assertEqual((d["id"], d["on"], d["turns"], d["state"]), ("0123abcd", "api", 2, "done"))
+        a = lab.argparse.Namespace(target="0123")
+        self.assertEqual(self.l.find_agent(a)[1], "0123abcd")  # found by asking, then remembered
+        self.assertEqual(self.l.known_agents(), {"0123abcd": "api"})
+        a.target = "x;rm"
+        with self.assertRaisesRegex(lab.LabError, "session ID"):
+            self.l.find_agent(a)
+
+    def test_scripts_parse(self):
+        for name in dir(lab):
+            if name.startswith("AGENT_") and name != "AGENT_HOME":
+                p = lab.subprocess.run(["bash", "-n"], input=getattr(lab, name), text=True)
+                self.assertEqual(p.returncode, 0, name)
+
+    def test_every_connection_notices_a_dead_network(self):
+        r = lab.Runner({"vm_user": "me"})
+        self.assertIn("ServerAliveInterval=15", r.ssh_argv("pve1", "x"))
+        self.assertIn("ServerAliveInterval=15", self.l.ssh_args(vm(1, "a"), "ssh-ed25519 K"))
+        self.assertIn("ServerAliveInterval 15", lab.ssh_config("me", "h", "ssh-ed25519 K"))
 
 
 class PlacementTest(Base):

@@ -1,6 +1,6 @@
 # lab
 
-Lightweight, zero-dependency Python 3 CLI for managing Proxmox VMs across `pve1`, `pve2`, and `pve3` over SSH.
+Lightweight, zero-dependency Python 3 CLI for managing Proxmox VMs across `pve1`, `pve2`, and `pve3`, and other Linux machines, over SSH.
 
 ## Design
 - **Single source of truth:** Proxmox VM config itself — native `tags` for labels, native `description` for notes, live resources via `pvesh get /cluster/resources --type vm --output-format json`, and live IPv4 via `qemu-guest-agent`.
@@ -19,7 +19,8 @@ Host pve1 pve2 pve3
 ```
 
 ## Commands
-- `lab ls [--tag T] [--node N] [--all] [--ips] [--json]`
+- `lab machine [ls | add <name> [user@host] | rm <name>]`: Linux machines that are not VMs
+- `lab ls [--type vm|machine|template] [--tag T] [--node N] [--all] [--ips] [--json]`
 - `lab info <target> [--json]`
 - `lab image build [--node pve1] [--storage tank] [--disk 60G]` / `lab image ls`
 - `lab new <name> [--node pve1] [--template 9000] [--cores 4] [--ram 8G] [--disk 60G] [--tags a,b] [--note "..."] [--no-provision] [--desktop]`
@@ -31,6 +32,7 @@ Host pve1 pve2 pve3
 - `lab secrets [ls | set <NAME> | rm <NAME> | grant <target> <NAME>... | revoke <target> <NAME>... | push <target>]`
 - `lab ssh <target> [--user calvin] [-- cmd...]`
 - `lab desktop <target>` / `lab desktop setup <target>`: open a VM's desktop on the Mac, or install one
+- `lab agent [start | ls | events | send | wait | stop | rm]`: claude and codex sessions on a VM or machine
 - `lab run <name>... | --all | --tag T -- cmd...`: run a command on VMs or nodes; several run at once
 - `lab cp <src> <dst>`: a VM side is `name:path`. VM to VM goes directly, with a key that works once for one directory
 - `lab completion [fish | zsh | bash] [--install]`: set up tab completion
@@ -71,6 +73,65 @@ added again.
 On a VM, `claude` and `codex` run through `sr`, in a shell or as
 `lab ssh api-1 -- claude`. Use `command claude` to bypass `sr`. `lab ssh`
 checks each VM's host key through Proxmox, so reused IPs cause no warnings.
+
+### Linux machines
+
+```bash
+lab machine add omarchy                    # or: lab machine add nas me@192.168.8.20
+lab provision omarchy                      # tools and logins
+lab ssh omarchy
+```
+
+A machine is its own type, next to VMs and templates. `ssh`, `run`, `cp`,
+`provision`, `upgrade`, `secrets`, `tag`, `note`, `info` and `ls` work on both.
+Commands that change a VM itself, such as `rm`, `resize` and `stop`, refuse
+machines. `run --all` and `upgrade --all` include provisioned machines.
+
+`add` asks you to confirm the machine's SSH fingerprint once; after that `lab`
+accepts no other key. Your SSH key must already be on it (`ssh-copy-id`).
+
+`provision` keeps the machine's own SSH key, git identity and `gh`, Claude and
+Codex logins, and adds only what is missing. It works in your home directory
+and never uses `sudo`; if a package is missing, it prints the command to run.
+`claude` and `codex` go through `sr` in bash, zsh and fish.
+
+`lab machine rm` takes back the logins and secrets `lab` added and leaves your
+files and tools alone. If the machine is offline it says what is left on it.
+
+Secrets live in memory under `/run/user`, so run `lab secrets push <name>` after
+a reboot. This needs "lingering", which `lab` turns on if the machine allows it.
+
+When a copy involves a machine and the two sides cannot connect, `lab cp` sends
+it through the Mac. The machine list is in `~/.config/lab/machines.json`.
+
+### Agents
+
+```bash
+lab agent start omarchy "fix the failing tests" --dir ~/code/app --worktree fix-tests \
+    -- claude --dangerously-skip-permissions
+lab agent events 3fa9c1d2 -f               # follow it live
+lab agent send 3fa9c1d2 "now add a test"   # same conversation
+lab agent wait 3fa9c1d2                    # block, then print only the answer
+```
+
+The command after `--` is `claude` (the default) or `codex`, with any options.
+`lab` runs it as given and only adds what it needs to get events back. Nobody is
+there to answer permission prompts, so without an option that allows a tool, the
+agent is refused it.
+
+`--worktree NAME` runs in a git worktree on a branch of that name, in
+`<repo>.worktrees/NAME`. It is created if needed, from `--base` or the current
+commit. `stop` and `rm` never delete a worktree. In `--dir`, `~` and
+relative paths mean the home directory there.
+
+Sessions run on the VM or machine and do not need this Mac. `events -f`
+reconnects by itself and misses nothing. For scripts, `events --json` prints one
+`{"n", "kind", "text"}` object per event, the same for both agents, `--since N`
+skips what you have seen, and `--raw` prints the agent's own events. `start` prints
+only the session ID on stdout, and reads the prompt from stdin if there is none.
+`wait`, and anything with `-f`, exits 0 if the last turn worked and 1 if not.
+
+Prompts and events are kept in `~/.local/state/lab/agents` there until `lab agent rm`.
 
 ### Placement and limits
 
