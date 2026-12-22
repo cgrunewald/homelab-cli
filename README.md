@@ -23,11 +23,14 @@ Host pve1 pve2 pve3
 - `lab info <target> [--json]`
 - `lab image build [--node pve1] [--storage tank] [--disk 60G]` / `lab image ls`
 - `lab new <name> [--node pve1] [--template 9000] [--cores 4] [--ram 8G] [--disk 60G] [--tags a,b] [--note "..."] [--no-provision]`
+- `lab resize <target> [--cores 8] [--ram 16G] [--disk 120G] [--reboot]`: disks can only grow; cores and RAM need a reboot
 - `lab provision <target>`: install tools and keys; safe to run again
 - `lab upgrade <target> | --all`: update `sr` and every agent CLI
-- `lab keys [setup | ls | add claude|codex <name> | rm claude|codex <name>]`
+- `lab keys [setup | ls | add github | add claude|codex <name> | rm ...]`
 - `lab secrets [ls | set <NAME> | rm <NAME> | grant <target> <NAME>... | revoke <target> <NAME>... | push <target>]`
 - `lab ssh <target> [--user calvin] [-- cmd...]`
+- `lab run <name>... | --all | --tag T -- cmd...`: run a command on VMs or nodes; several run at once
+- `lab cp <src> <dst>`: a VM side is `name:path`. VM to VM goes directly, with a key that works once for one directory
 - `lab tag <target> [+a | -b | a,b]`
 - `lab note <target> ["text" | --clear]`
 - `lab start|stop|reboot <target>`
@@ -53,13 +56,18 @@ After that, `lab new api-1` clones the newest image on the node, installs
 
 | Key | Kept on the Mac | On the VM | On `lab rm` |
 |---|---|---|---|
-| GitHub | nowhere | an SSH key made on the VM | removed from GitHub |
+| `git` over SSH | nowhere | an SSH key made on the VM | removed from GitHub |
+| `gh` | Keychain, a login shared by every VM with less access than the Mac's | `~/.config/gh/hosts.yml` | deleted with the VM |
 | Claude | Keychain, one-year subscription token shared by every VM | the `sr` account's directory | deleted with the VM |
 | Codex | `~/.config/lab/keys/codex/` | `~/.codex/auth.json` | taken back for the next VM |
 
 Codex replaces its tokens as it runs, so a login is only lent to one VM at a
 time. Delete VMs with `lab rm` while they are running, or the login has to be
 added again.
+
+On a VM, `claude` and `codex` run through `sr`, in a shell or as
+`lab ssh api-1 -- claude`. Use `command claude` to bypass `sr`. `lab ssh`
+checks each VM's host key through Proxmox, so reused IPs cause no warnings.
 
 ### Other secrets
 

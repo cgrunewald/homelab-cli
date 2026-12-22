@@ -16,6 +16,7 @@ lab = importlib.util.module_from_spec(spec)
 loader.exec_module(lab)
 
 TOKEN = "sk-ant-oat01-abc"
+GH_TOKEN = "gho_vmtoken"
 AUTH = json.dumps({"tokens": {"refresh_token": "r1"}})
 AUTH2 = json.dumps({"tokens": {"refresh_token": "r2"}})
 
@@ -42,7 +43,10 @@ class FakeRunner:
             return 0, json.dumps([{"name": "docker0", "ip-addresses": addr("172.17.0.1")},
                                   {"name": "eth0", "ip-addresses": addr("192.168.8.50")}]), ""
         if s.startswith("pvesh get /nodes/") and "/config" in s:
-            return 0, json.dumps({"smbios1": "uuid=" + self.uuid}), ""
+            return 0, json.dumps({"smbios1": "uuid=" + self.uuid, "cores": 4, "memory": "8192",
+                                  "scsi0": "tank:vm-100-disk-0,discard=on,size=60G,ssd=1"}), ""
+        if s.startswith("pvesh get /nodes/pve1/status"):
+            return 0, json.dumps({"cpuinfo": {"cpus": 32}, "memory": {"total": 60 << 30}}), ""
         if "ssh_host_ed25519" in s:
             return 0, json.dumps({"exitcode": 0, "out-data": "ssh-ed25519 HOSTKEY root@x\n"}), ""
         return 0, "", ""
@@ -199,11 +203,12 @@ class KeysSetupTest(Base):
         l.sr_accounts = lambda p: {"claude": ["default", "home", "work"], "codex": ["default"]}[p]
         added = []
         l.add_claude = added.append
+        l.add_github = lambda: added.append("github")
         l.add_codex = lambda name=None: added.append("codex")
-        answers = iter(["", "n", "y"])
+        answers = iter(["y", "", "n", "y"])
         with mock.patch("builtins.input", lambda q: next(answers)):
             self.call(l, "keys", "setup")
-        self.assertEqual(added, ["main", "codex"])
+        self.assertEqual(added, ["github", "main", "codex"])
 
 
 class SecretsTest(Base):
@@ -263,11 +268,145 @@ class SecretsTest(Base):
                 self.assertEqual(lab.subprocess.run([shell, "-n"], input=s, text=True).returncode, 0)
 
 
+class SSHTest(Base):
+    def argv(self, l, *cmd):
+        a = lab.build_parser().parse_args(["ssh", "a"])
+        a.cmd = list(cmd)
+        with mock.patch("os.execvp") as ex, contextlib.redirect_stderr(io.StringIO()):
+            l.cmd_ssh(a)
+        return ex.call_args[0][1]
+
+    def test_checks_the_key_from_proxmox(self):
+        argv = self.argv(self.make([vm(100, "a")]))
+        self.assertIn("KnownHostsCommand=/bin/echo lab-vm ssh-ed25519 HOSTKEY", argv)
+        self.assertIn("StrictHostKeyChecking=yes", argv)
+        self.assertEqual(argv[-1], "calvin@192.168.8.50")
+
+    def test_command_uses_the_shell_setup(self):
+        argv = self.argv(self.make([vm(100, "a")]), "claude", "-p", "hi")
+        self.assertEqual(argv[-2], "calvin@192.168.8.50")
+        self.assertTrue(argv[-1].endswith("; claude -p hi"))
+        self.assertIn("shell.sh", argv[-1])
+
+    def test_falls_back_without_a_key(self):
+        l = self.make([vm(100, "a")])
+        l.host_key = mock.Mock(side_effect=lab.LabError("no"))
+        self.assertEqual(self.argv(l), ["ssh", "calvin@192.168.8.50"])
+
+    def test_shell_functions(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(d + "/.local/bin")
+            with open(d + "/.local/bin/sr", "w") as f:
+                f.write('#!/bin/sh\necho "sr:$*"\n')
+            os.chmod(d + "/.local/bin/sr", 0o755)
+            for shell in ("sh", "bash"):
+                p = lab.subprocess.run([shell, "-c", lab.SHELL_SETUP + "claude -p 'a b'\ncodex x"], text=True,
+                                       env={"HOME": d, "PATH": "/usr/bin:/bin"}, stdout=lab.subprocess.PIPE)
+                self.assertEqual(p.stdout, "sr:claude -p a b\nsr:codex x\n")
+
+
+class ResizeTest(Base):
+    def qm(self, l):
+        return [c for _, c in l.runner.calls if c[0] == "qm" and c[1] in ("set", "disk", "reboot")]
+
+    def test_resize_and_reboot(self):
+        l = self.make([vm(100, "a")])
+        self.assertEqual(self.call(l, "resize", "a", "--cores", "8", "--ram", "16G", "--disk", "120G", "--reboot"), 0)
+        self.assertEqual(self.qm(l), [["qm", "set", "100", "--cores", "8", "--memory", "16384"],
+                                      ["qm", "disk", "resize", "100", "scsi0", "122880M"],
+                                      ["qm", "reboot", "100"]])
+        self.assertIn("cores 4 -> 8, RAM 8G -> 16G, disk 60G -> 120G", self.out.getvalue())
+
+    def test_never_reboots_unasked(self):
+        l = self.make([vm(100, "a")])
+        with mock.patch("sys.stdin", io.StringIO()):
+            self.call(l, "resize", "a", "--cores", "8")
+        self.assertEqual(self.qm(l), [["qm", "set", "100", "--cores", "8"]])
+        self.assertIn("lab reboot a", self.out.getvalue())
+
+    def test_bad_sizes_change_nothing(self):
+        for bad in (["--disk", "30G"], ["--cores", "33"], ["--cores", "0"], ["--ram", "64G"], ["--ram", "8"], []):
+            l = self.make([vm(100, "a")])
+            with self.assertRaises(lab.LabError):
+                self.call(l, "resize", "a", *(["--cores", "8"] + bad if "--cores" not in bad and bad else bad))
+            self.assertEqual(self.qm(l), [])
+
+    def test_same_size_is_a_no_op(self):
+        l = self.make([vm(100, "a")])
+        self.call(l, "resize", "a", "--cores", "4", "--ram", "8G", "--disk", "60G", "--reboot")
+        self.assertEqual(self.qm(l), [])
+
+    def test_warns_when_the_node_is_overcommitted(self):
+        l = self.make([vm(100, "a"), dict(vm(101, "b"), maxmem=50 << 30)])
+        self.call(l, "resize", "a", "--ram", "16G", "--reboot")
+        self.assertIn("could use 66G of its 60G", self.err.getvalue())
+
+
+class RunTest(Base):
+    def run_on(self, l, *targets, cmd=("true",), **opts):
+        a = lab.build_parser().parse_args(["run"] + list(targets))
+        a.cmd = list(cmd)
+        for k, v in opts.items():
+            setattr(a, k, v)
+        with mock.patch.object(lab.subprocess, "run", return_value=types.SimpleNamespace(returncode=7)) as r:
+            rc = l.cmd_run(a)
+        return rc, r.call_args[0][0]
+
+    def test_one_vm(self):
+        l = self.make([vm(100, "a")])
+        rc, argv = self.run_on(l, "a", cmd=("grep", "a b", "f"))
+        self.assertEqual(rc, 7)
+        self.assertIn("KnownHostsCommand=/bin/echo lab-vm ssh-ed25519 HOSTKEY", argv)
+        self.assertTrue(argv[-1].endswith("; grep 'a b' f"))
+        self.assertTrue(self.run_on(l, "a", cmd=("ls | wc -l",))[1][-1].endswith("; ls | wc -l"))
+
+    def test_node(self):
+        l = self.make([])
+        l.runner.target = lambda n: n
+        self.assertEqual(self.run_on(l, "pve1", cmd=("zpool", "status"))[1][-2:], ["pve1", "zpool status"])
+
+    def test_all_means_managed_and_running(self):
+        l = self.make([vm(100, "a", tags="lab-managed"), vm(101, "b"),
+                       vm(102, "c", status="stopped", tags="lab-managed")])
+        self.assertIn("calvin@192.168.8.50", self.run_on(l, all=True)[1])
+        with self.assertRaises(lab.LabError):
+            self.run_on(l, "a", all=True)
+        with self.assertRaises(lab.LabError):
+            self.run_on(l)
+
+
+class CopyTest(Base):
+    def test_endpoints(self):
+        self.assertEqual(lab.split_endpoint("api-1:x/y"), ("api-1", "x/y"))
+        self.assertEqual(lab.split_endpoint("api-1:"), ("api-1", ""))
+        self.assertEqual(lab.split_endpoint("./a:b"), (None, "./a:b"))
+        self.assertEqual(lab.split_endpoint("file"), (None, "file"))
+
+    def test_key_is_confined(self):
+        line = lab.rrsync_line("ssh-ed25519 K x", "/home/c/my dir", "10.0.0.1", "lab-cp-1", now=0)
+        self.assertEqual(line, 'restrict,from="10.0.0.1",expiry-time="197001010010Z",'
+                               """command="rrsync -wo '/home/c/my dir'" ssh-ed25519 K lab-cp-1""")
+        for bad in ('/a"b', "/a\nb", "/a\\b"):
+            with self.assertRaises(lab.LabError):
+                lab.rrsync_line("ssh-ed25519 K", bad, "10.0.0.1", "m")
+
+    def test_refuses(self):
+        l = self.make([vm(100, "a")])
+        for src, dst in (("x", "y"), ("a:x", "a:y"), ("pve1:x", "a:y"), ("x", "nope:y")):
+            with self.assertRaises(lab.LabError):
+                self.call(l, "cp", src, dst)
+
+    def test_scripts_parse(self):
+        for script in (lab.COPY_TARGET, lab.COPY_ALLOW, lab.COPY_SEND, lab.GROW_ROOT):
+            self.assertEqual(lab.subprocess.run(["bash", "-n"], input=script, text=True).returncode, 0)
+
+
 class ProvisionTest(Base):
     def ready(self, **kw):
         l = self.make([vm(100, "a", **kw)])
         l.keys.add_claude("work", TOKEN)
         l.keys.add_codex("one", AUTH)
+        l.keys.add_github("me", GH_TOKEN)
         return l
 
     def test_provision(self):
@@ -278,6 +417,10 @@ class ProvisionTest(Base):
             self.assertNotIn(TOKEN, command)
             self.assertNotIn("r1", command)
         self.assertTrue(any("sr login claude work --token" in c and d == TOKEN for _, _, c, d in l.runner.vm_calls))
+        self.assertEqual([d for _, _, c, d in l.runner.vm_calls if "gh auth login" in c], [GH_TOKEN])
+        self.assertNotIn("gho_", str([c for _, _, c, _ in l.runner.vm_calls]) + str(self.chain.argv))
+        with open(l.keys.index) as f:
+            self.assertNotIn("gho_", f.read())
         self.assertEqual(l.runner.auth, AUTH)
         self.assertEqual([(k["title"], k["key"]) for k in self.gh_keys], [("lab/pve1/100/a", "ssh-ed25519 VMKEY")])
         self.assertIn(("pve1", ["qm", "set", "100", "--tags", "lab-managed;mine"]), l.runner.calls)
