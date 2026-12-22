@@ -1068,8 +1068,50 @@ class ProvisionTest(Base):
         self.assertEqual(l.runner.auth, AUTH2)
         self.assertEqual(len(self.gh_keys), 1)
 
+    def test_skill_fits_where_it_is(self):
+        box = {"type": "machine", "name": "box", "address": "10.0.0.5"}
+        here = lab.skill_text(vm(100, "api"), "api.lan")
+        there = lab.skill_text(box, "box.x.ts.net", tailnet=True)
+        for text in (here, there, lab.skill_text(box, "10.0.0.5")):
+            self.assertTrue(text.startswith("---\nname: lab-environment\ndescription: "))
+            self.assertIsNone(lab.re.search(r"@[A-Z]+@", text))
+            self.assertIn(lab.SKILL_MARK, text)
+        self.assertIn("http://api.lan:3000", here)
+        self.assertIn("lab snap api create", here)
+        self.assertNotIn("lab snap", there)
+        self.assertIn("https://box.x.ts.net:3000", there)
+        self.assertNotIn("tailscale serve", lab.skill_text(box, "10.0.0.5"))
+
+    def test_skill_install_and_remove(self):
+        def bash(script, **env):
+            return lab.subprocess.run(["bash"], input=lab.script_with(script, MARK=lab.SKILL_MARK, **env), text=True, check=True,
+                                      env={"HOME": self.dir, "PATH": "/usr/bin:/bin"}, stdout=lab.subprocess.PIPE).stdout
+
+        def read(path):
+            with open(path) as f:
+                return f.read()
+        files = [os.path.join(self.dir, d, "skills/lab-environment/SKILL.md") for d in (".claude", ".codex")]
+        os.makedirs(os.path.dirname(files[1]))
+        with open(files[1], "w") as f:
+            f.write("mine")
+        for text in ("one", "two"):
+            self.assertIn("keeping", bash(lab.SKILL_INSTALL, SKILL=lab.SKILL_MARK + text))
+        self.assertEqual([read(f) for f in files], [lab.SKILL_MARK + "two", "mine"])
+        bash(lab.SKILL_REMOVE)
+        self.assertEqual([os.path.exists(f) for f in files], [False, True])
+
+    def test_tailnet_name(self):
+        tool = os.path.join(self.dir, "tailscale")
+        with open(tool, "w") as f:
+            f.write("#!/bin/sh\ncat <<'E'\n{\n  \"Self\": {\n    \"DNSName\": \"box.x.ts.net.\",\n    \"OS\": \"linux\"\n  }\n}\nE\n")
+        os.chmod(tool, 0o755)
+        p = lab.subprocess.run(["bash"], input=lab.TAILNET_NAME, text=True, stdout=lab.subprocess.PIPE,
+                               env={"PATH": self.dir + ":/usr/bin:/bin"})
+        self.assertEqual(p.stdout, "box.x.ts.net\n")
+
     def test_scripts_parse(self):
-        for s in (lab.SETUP_SCRIPT, lab.SR_RELEASE_SCRIPT, lab.SR_TIDY):
+        for s in (lab.SETUP_SCRIPT, lab.SR_RELEASE_SCRIPT, lab.SR_TIDY, lab.SKILL_INSTALL, lab.SKILL_REMOVE,
+                  lab.TAILNET_NAME, lab.REGISTER_NAME):
             self.assertEqual(lab.subprocess.run(["bash", "-n"], input=s, text=True).returncode, 0)
 
     def test_missing_keys_do_not_stop_the_rest(self):

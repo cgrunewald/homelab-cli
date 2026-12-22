@@ -133,6 +133,40 @@ only the session ID on stdout, and reads the prompt from stdin if there is none.
 
 Prompts and events are kept in `~/.local/state/lab/agents` there until `lab agent rm`.
 
+### Services on VMs and machines
+
+`lab provision` gives Claude and Codex a `lab-environment` skill. It tells them
+where they are running, how to run a service that outlives their session, which
+address to give you, and how to use secrets. Provision again to update it. It is
+in `~/.claude/skills` and `~/.codex/skills`; a skill of that name that `lab` did
+not write is left alone.
+
+A VM is `http://<name>.lan:<port>`, from the router's DNS. `domain` in the config
+changes `lan`. A machine on the tailnet uses its tailnet name, and any other the
+address `lab` has for it.
+
+To open VMs away from home, connect the router to the tailnet (GL.iNet Flint 2):
+
+1. On the router: Applications > Tailscale. Turn it on, sign in, and turn on
+   "Advertise LAN Subnets" ("Allow Remote Access LAN" before firmware 4.9).
+2. In the Tailscale admin console, on the router's machine page, approve the
+   route `192.168.8.0/24`.
+3. On the console's DNS page, add a custom nameserver `192.168.8.1` restricted to
+   the domain `lan`.
+4. Also disable key expiry on the router's machine page, or it drops off the
+   tailnet after six months.
+5. Turning on Tailscale makes the router name devices `<name>.<tailnet>.ts.net`
+   instead of `<name>.lan`, and its DNS ignores the tailnet. To fix both, run this
+   on the router (`ssh root@192.168.8.1`):
+
+   ```sh
+   echo 'domain=lan,192.168.8.0/24' >> /etc/dnsmasq.conf
+   uci set dhcp.@dnsmasq[0].localservice='0'; uci commit dhcp
+   /etc/init.d/dnsmasq restart
+   ```
+
+Linux devices away from home also need `sudo tailscale set --accept-routes`.
+
 ### Placement and limits
 
 Without `--node`, `lab new` picks the node with the largest share of RAM left,

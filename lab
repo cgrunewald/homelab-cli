@@ -12,7 +12,8 @@ Configuration (lowest to highest precedence):
   {"nodes": ["pve1", "pve2", "pve3"], "ssh_user": null, "vm_user": "calvin",
    "default_template": 9000, "default_node": "pve1", "connect_timeout": 2,
    "ssh_pubkeys": ["~/.ssh/id_ed25519.pub"], "image_packages": ["git", ...],
-   "reserve_ram": "10G", "ram_ratio": 1, "cpu_ratio": 4, "disk_warn": 80, "disk_max": 90}
+   "reserve_ram": "10G", "ram_ratio": 1, "cpu_ratio": 4, "disk_warn": 80, "disk_max": 90,
+   "domain": "lan"}
 
 "lab new" clones the newest image made by "lab image build" on the node, and
 falls back to default_template. Without --node it picks the node with the
@@ -48,7 +49,7 @@ import threading
 import time
 import uuid
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 
 DEFAULTS = {
     "nodes": ["pve1", "pve2", "pve3"],
@@ -68,6 +69,7 @@ DEFAULTS = {
     "cpu_ratio": 4.0,       # promised cores / CPU threads
     "disk_warn": 80,        # percent of the storage really in use
     "disk_max": 90,
+    "domain": "lan",        # what the router's DNS puts after each VM's name
 }
 
 IMAGE_TAG = "lab-image"      # templates made by "lab image build"
@@ -1080,6 +1082,162 @@ codex() { sr codex "$@"; }
 if [ -z "${DISPLAY:-}" ] && [ -S /tmp/.X11-unix/X1 ]; then export DISPLAY=:1; fi
 '''
 
+# On a machine: no sudo, so the user's own in-memory directory, which only
+# outlives a logout if the user "lingers".
+MACHINE_SECRETS_DIR = "/run/user/$(id -u)/lab-secrets"
+
+# Teaches Claude and Codex where they are running. The description is always in
+# their context; the rest is read when they need it.
+SKILL_MARK = '<!-- Written by "lab provision"; changes here are overwritten. -->'
+SKILL_TEXT = r'''---
+name: lab-environment
+description: This computer is @WHAT@, and the user works from other devices. Read this before starting any server, web app, dev server, dashboard or background service, before giving the user a URL, and when you need a secret or API key.
+---
+@MARK@
+
+# Working on @NAME@
+
+You are on @WHAT@. The user is on another device, on the home network or the
+tailnet, so `localhost` links do not work for them.
+
+@RULES@
+
+## Run a service the user can open
+
+1. Pick a free port from 3000 up; `ss -ltn` shows the ones in use.
+2. Listen on `0.0.0.0`, not `127.0.0.1`. Many dev servers need an option for it,
+   such as `--host 0.0.0.0`.
+3. Run it as a systemd user service, so it outlives your session. Processes you
+   start in the background are killed when the session ends.
+
+   ```bash
+   systemd-run --user --unit=myapp --collect --working-directory="$PWD" \
+     -p Restart=on-failure --setenv=PATH="$PATH" \
+     npm run dev -- --host 0.0.0.0 --port 3000
+   ```
+
+   See it with `systemctl --user status myapp` and `journalctl --user -u myapp`,
+   and stop it with `systemctl --user stop myapp`. This does not survive a reboot.
+   If it should, write `~/.config/systemd/user/myapp.service` with
+   `WantedBy=default.target` and run `systemctl --user enable --now myapp`.
+   With Docker, use `docker run -d --restart unless-stopped -p 3000:3000 ...`.
+@LINGER@
+4. Check it by the address the user will use, then give them that link:
+
+   ```bash
+   curl -sS -o /dev/null -w '%{http_code}\n' http://@HOST@:3000
+   ```
+
+If the server rejects the host name, allow `@HOST@`: `server.allowedHosts` in
+Vite, `allowedDevOrigins` in Next.js, `ALLOWED_HOSTS` in Django.
+@ACCESS@
+
+## Keep it private
+
+- Anyone on the home network or tailnet can open what listens on `0.0.0.0`. Add a
+  login to anything sensitive or able to run commands.
+- Keep databases and other internal services on `127.0.0.1`. Docker's `-p` opens a
+  port to everyone; use `-p 127.0.0.1:5432:5432` for those.
+- Do not put anything on the public internet (`tailscale funnel`, ngrok, Cloudflare
+  tunnels) unless the user asks for it.
+
+## Secrets
+
+Secrets the user has granted are files in `@SECRETS@`, named after the secret. Run a
+command with one in its environment with `lab-run`, and never print or save the value:
+
+```bash
+lab-run OPENAI_API_KEY -- npm start
+```
+
+If one is missing, ask the user to run `lab secrets grant @NAME@ OPENAI_API_KEY` on
+their Mac.
+
+## What the user can do from their Mac
+
+The `lab` command is on their Mac, not here. Suggest these when they help:
+
+- `lab ssh @NAME@` opens a shell, and `lab cp @NAME@:path .` copies files.
+@COMMANDS@'''
+
+SKILL_VM = dict(
+    RULES="""This VM is for this kind of work: `sudo` needs no password, Docker and Node are
+installed, and you can install what you need.""",
+    LINGER="", ACCESS="", SECRETS="/run/lab-secrets",
+    COMMANDS="""- `lab snap @NAME@ create <snapshot>` before something risky.
+- `lab desktop setup @NAME@`, then `lab desktop @NAME@`, for programs with a window.
+""")
+SKILL_MACHINE = dict(
+    RULES="""This is the user's own computer, not a throwaway VM. Other things run here: do not
+stop services you did not start, and ask before installing system packages or
+changing system settings.""",
+    LINGER="""   User services stop at logout unless `loginctl show-user "$USER" -p Linger` says
+   `yes`. If it does not, run `loginctl enable-linger`, or ask the user to run it
+   with `sudo`.
+""",
+    ACCESS="""
+That check runs on this machine, so it does not prove that the firewall lets others
+in. If the user cannot open the link, ask them before you change the firewall.
+""", SECRETS=MACHINE_SECRETS_DIR, COMMANDS="")
+SKILL_TAILNET = """
+This machine is on the tailnet itself. If a firewall blocks the port, or the app needs
+HTTPS, `tailscale serve --bg --https=3000 localhost:3000` publishes it to the tailnet
+only, at `https://@HOST@:3000`; the app can then listen on `127.0.0.1`. If that is
+denied, ask the user to run `sudo tailscale set --operator=$USER` once. See what is
+published with `tailscale serve status`, and undo it with
+`tailscale serve --https=3000 off`.
+"""
+
+
+def skill_text(v, host, tailnet=False):
+    parts = dict(SKILL_MACHINE if is_machine(v) else SKILL_VM)
+    if tailnet:
+        parts["ACCESS"] += SKILL_TAILNET
+    text = SKILL_TEXT
+    for k, x in dict(parts, MARK=SKILL_MARK, HOST=host, WHAT="'%s', %s" % (
+            v["name"], "the user's Linux machine" if is_machine(v) else "a virtual machine in the user's homelab"),
+            NAME=v["name"]).items():
+        text = text.replace("@%s@" % k, x)
+    return text
+
+
+SKILL_DIRS = "~/.claude/skills/lab-environment ~/.codex/skills/lab-environment"
+SKILL_INSTALL = r'''
+set -eu
+umask 022
+for d in ''' + SKILL_DIRS + r'''; do
+  f=$d/SKILL.md
+  if [ -e "$f" ] && ! grep -qF "$MARK" "$f"; then echo "keeping $f, which lab did not write"; continue; fi
+  mkdir -p "$d"
+  printf '%s' "$SKILL" > "$d/.new" && mv "$d/.new" "$f"
+done
+'''
+SKILL_REMOVE = r'''
+for d in ''' + SKILL_DIRS + r'''; do
+  if grep -qF "$MARK" "$d/SKILL.md" 2>/dev/null; then rm -f "$d/SKILL.md"; rmdir "$d" 2>/dev/null || true; fi
+done
+'''
+
+# This machine's own name on the tailnet, if it is on one.
+TAILNET_NAME = r'''
+command -v tailscale >/dev/null || exit 0
+tailscale status --json --peers=false 2>/dev/null | sed -n 's/^ *"DNSName": "\([^"]*[^".]\)\.*",*$/\1/p' | head -1
+'''
+
+# A VM asks the router for an address before cloud-init has named it, so the
+# router's DNS knows it under the image's name. Ask again if so.
+REGISTER_NAME = r'''
+set -eu
+ip=$(ip -4 route get 1.1.1.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p')
+dev=$(ip -4 route get 1.1.1.1 | sed -n 's/.* dev \([^ ]*\).*/\1/p')
+known() { resolvectl query -4 --synthesize=no --cache=no "$HOST" 2>/dev/null | grep -qwF "$ip"; }
+if known; then exit 0; fi
+sudo networkctl reconfigure "$dev"
+for i in $(seq 20); do sleep 1; if known; then exit 0; fi; done
+echo "the router does not know $HOST; services are at http://$ip instead" >&2
+exit 1
+'''
+
 # These run on the VM as vm_user and are safe to run again.
 VM_PATH = 'export PATH="$HOME/.local/bin:$PATH"\n'
 
@@ -1089,6 +1247,7 @@ umask 022
 mkdir -p ~/.local/bin
 install -d -m 700 ~/.ssh ~/.codex
 if getent group docker >/dev/null; then sudo usermod -aG docker "$(id -un)"; fi
+sudo loginctl enable-linger "$(id -un)"  # user services run without a login
 [ -e ~/.ssh/id_ed25519 ] || ssh-keygen -q -t ed25519 -N '' -C "$(hostname)" -f ~/.ssh/id_ed25519
 mkdir -p ~/.config/lab
 printf '%s' "$SHELL_SETUP" > ~/.config/lab/shell.sh
@@ -1269,9 +1428,6 @@ done
 '''
 
 
-# On a machine: no sudo, so the user's own in-memory directory, which only
-# outlives a logout if the user "lingers".
-MACHINE_SECRETS_DIR = "/run/user/$(id -u)/lab-secrets"
 MACHINE_SECRETS_PREPARE = r'''
 set -eu
 me=$(id -un) run=/run/user/$(id -u)
@@ -1816,7 +1972,8 @@ class Lab:
         leased = self.keys.codex_lease(ident(m))
         if self.probe(m)["status"] == "online":
             run = self.connect(m)
-            undo = [("the shell setup", "bash -s", MACHINE_SHELL_UNDO)] if MANAGED_TAG in vm_tags(m) else [
+            undo = [("the shell setup", "bash -s", MACHINE_SHELL_UNDO),
+                    ("the agent skill", "bash -s", script_with(SKILL_REMOVE, MARK=SKILL_MARK))] if MANAGED_TAG in vm_tags(m) else [
                 ("secrets", "bash -s", 'rm -rf "/run/user/$(id -u)/lab-secrets" ~/.local/bin/lab-run\n')]
             for x in m["added"]:
                 if x == "gh":
@@ -2687,6 +2844,19 @@ class Lab:
             self.keys.return_codex(got[0], got[1])
             raise
 
+    def dns_name(self, v):
+        return "%s.%s" % (v["name"].split(".")[0].lower(), self.cfg["domain"])
+
+    def give_skill(self, v, run):
+        host, tailnet = self.dns_name(v), False
+        if is_machine(v):
+            name = run("tailnet name", "bash -s", VM_PATH + TAILNET_NAME).strip()
+            host, tailnet = name or v["address"], bool(name)
+        said = run("agent skill", "bash -s", script_with(SKILL_INSTALL, MARK=SKILL_MARK,
+                                                         SKILL=skill_text(v, host, tailnet))).strip()
+        if said:
+            eprint("%s: %s" % (v["name"], said))
+
     def finish_provision(self, name, todo):
         if todo:
             eprint("%s is up but incomplete: %s. Fix the warnings above, then run: lab provision %s" % (
@@ -2749,6 +2919,7 @@ class Lab:
         step("adding a Codex login", lambda: self.give_codex(m, run))
         if self.keys.granted(m["id"]):
             step("sending secrets", lambda: self.push_secrets(m, run=run))
+        step("teaching the agents about this machine", lambda: self.give_skill(m, run))
         step("checking sr accounts", lambda: run("sr", "bash -s", SR_TIDY))
         return self.finish_provision(name, todo)
 
@@ -2779,6 +2950,9 @@ class Lab:
         step("adding a Codex login", lambda: self.give_codex(v, run))
         if self.keys.granted(self.uuid(v)):
             step("sending secrets", lambda: self.push_secrets(v, run=run))
+        host = self.dns_name(v)
+        step("naming it %s" % host, lambda: run("DNS name", "bash -s", script_with(REGISTER_NAME, HOST=host)))
+        step("teaching the agents about this VM", lambda: self.give_skill(v, run))
         step("checking sr accounts", lambda: run("sr", "bash -s", SR_TIDY))
         tags = vm_tags(v)
         if MANAGED_TAG not in tags:
