@@ -28,6 +28,7 @@ class FakeRunner:
         self.auth = ""          # the VM's ~/.codex/auth.json
         self.uuid = "4793d38e-fb8c-41a3-bdef-cdea0160d949"
         self.fail = None        # substring of a VM command that should fail
+        self.ram, self.disk, self.lxc = {"pve1": 60}, 5, []  # GB per node, percent used, containers
 
     def run(self, node, argv, timeout=60, connect_timeout=None):
         self.calls.append((node, [str(a) for a in argv]))
@@ -38,7 +39,10 @@ class FakeRunner:
             return 0, json.dumps([
                 {"storage": "local", "type": "dir", "active": 1, "content": "iso"},
                 {"storage": "local-lvm", "type": "lvmthin", "active": 1, "content": "images", "avail": 9},
-                {"storage": "tank", "type": "zfspool", "active": 1, "content": "images", "avail": 5}]), ""
+                {"storage": "tank", "type": "zfspool", "active": 1, "content": "images", "avail": 5,
+                 "used": self.disk, "total": 100}]), ""
+        if s.startswith("pvesh get /nodes/") and "/lxc" in s:
+            return 0, json.dumps(self.lxc), ""
         if "network-get-interfaces" in s:
             addr = lambda ip: [{"ip-address-type": "ipv4", "ip-address": ip}]
             return 0, json.dumps([{"name": "docker0", "ip-addresses": addr("172.17.0.1")},
@@ -46,8 +50,9 @@ class FakeRunner:
         if s.startswith("pvesh get /nodes/") and "/config" in s:
             return 0, json.dumps({"smbios1": "uuid=" + self.uuid, "cores": 4, "memory": "8192",
                                   "scsi0": "tank:vm-100-disk-0,discard=on,size=60G,ssd=1"}), ""
-        if s.startswith("pvesh get /nodes/pve1/status"):
-            return 0, json.dumps({"cpuinfo": {"cpus": 32}, "memory": {"total": 60 << 30}}), ""
+        if s.startswith("pvesh get /nodes/") and "/status" in s and node in self.ram:
+            return 0, json.dumps({"cpuinfo": {"cpus": 32}, "loadavg": ["0.1"],
+                                  "memory": {"total": self.ram[node] << 30, "used": 1 << 30}}), ""
         if "ssh_host_ed25519" in s:
             return 0, json.dumps({"exitcode": 0, "out-data": "ssh-ed25519 HOSTKEY root@x\n"}), ""
         return 0, "", ""
@@ -88,7 +93,7 @@ class FakeKeychain:
 
 def vm(vmid, name, node="pve1", template=0, status="running", tags=""):
     return {"vmid": vmid, "name": name, "node": node, "template": template, "status": status,
-            "tags": tags, "type": "qemu"}
+            "tags": tags, "type": "qemu", "maxmem": 8 << 30, "maxcpu": 4, "maxdisk": 60 << 30}
 
 
 class Base(unittest.TestCase):
@@ -513,10 +518,137 @@ class ResizeTest(Base):
         self.call(l, "resize", "a", "--cores", "4", "--ram", "8G", "--disk", "60G", "--reboot")
         self.assertEqual(self.qm(l), [])
 
-    def test_warns_when_the_node_is_overcommitted(self):
-        l = self.make([vm(100, "a"), dict(vm(101, "b"), maxmem=50 << 30)])
-        self.call(l, "resize", "a", "--ram", "16G", "--reboot")
-        self.assertIn("could use 66G of its 60G", self.err.getvalue())
+    def test_must_fit_on_the_node(self):
+        for args, vms in ((["--ram", "16G"], [dict(vm(101, "b"), maxmem=40 << 30)]),
+                          (["--cores", "8"], [dict(vm(101, "b"), maxcpu=124)])):
+            l = self.make([vm(100, "a")] + vms)
+            with self.assertRaisesRegex(lab.LabError, "does not have room"):
+                self.call(l, "resize", "a", *args)
+            self.assertEqual(self.qm(l), [])
+            self.call(l, "resize", "a", "--reboot", "--force", *args)
+            self.assertIn("warning", self.err.getvalue())
+            self.assertEqual(len(self.qm(l)), 2)
+
+    def test_shrinking_is_allowed_on_a_full_node(self):
+        l = self.make([vm(100, "a"), dict(vm(101, "b"), maxmem=55 << 30)])
+        self.call(l, "resize", "a", "--ram", "4G", "--reboot")
+        self.assertEqual(self.qm(l)[0], ["qm", "set", "100", "--memory", "4096"])
+
+    def test_reboot_checks_a_waiting_resize(self):
+        l = self.make([dict(vm(100, "a"), maxmem=4 << 30), dict(vm(101, "b"), maxmem=45 << 30)])
+        with self.assertRaisesRegex(lab.LabError, "RAM: needs 8G, but 45G of 50G"):
+            self.call(l, "reboot", "a")
+        self.assertEqual(self.qm(l), [])
+        l = self.make([vm(100, "a"), dict(vm(101, "b"), maxmem=55 << 30)])
+        self.call(l, "reboot", "a")  # nothing is waiting
+
+
+class InventoryTest(Base):
+    def test_trusts_the_nodes_own_list(self):
+        l = self.make([vm(100, "gone"), vm(101, "a", status="stopped", tags="x"), vm(102, "b", "pve2")])
+        run = l.runner.run
+        own = [{"vmid": 101, "name": "a", "status": "running", "cpus": 8, "maxmem": 1 << 30},
+               {"vmid": 103, "name": "fresh", "status": "stopped", "tags": "y"}]
+        l.runner.run = lambda node, argv, **kw: (
+            (0, json.dumps(own), "") if argv[2] == "/nodes/pve1/qemu" else run(node, argv, **kw))
+        got = {v["name"]: v for v in l.all_vms()}
+        self.assertEqual(sorted(got), ["a", "b", "fresh"])  # pve2 gave no list of its own
+        self.assertEqual((got["a"]["status"], got["a"]["maxcpu"], got["a"]["tags"]), ("running", 8, ""))
+        self.assertEqual((got["fresh"]["node"], got["fresh"]["type"]), ("pve1", "qemu"))
+
+
+class PlacementTest(Base):
+    def new(self, l, *argv):
+        with mock.patch.object(lab, "wait_for_ip", return_value=[]):
+            self.call(l, "new", "x", *argv)
+        return next(n for n, c in l.runner.calls if c[:2] == ["qm", "clone"])
+
+    def make2(self, *vms, images=("pve1", "pve2")):
+        l = self.make([vm(9001 + i, "lab-%d" % i, n, template=1, tags="lab-image") for i, n in enumerate(images)]
+                      + list(vms))
+        l.runner.ram = {"pve1": 60, "pve2": 60}
+        return l
+
+    def test_picks_the_node_with_most_room(self):
+        self.assertEqual(self.new(self.make2()), "pve1")  # default_node wins a tie
+        self.assertEqual(self.new(self.make2(vm(100, "a"))), "pve2")
+        self.assertEqual(self.new(self.make2(vm(100, "a", status="stopped"))), "pve1")
+        self.assertEqual(self.new(self.make2(vm(100, "a"), vm(101, "b", "pve2"), vm(102, "c", "pve2"))), "pve1")
+        l = self.make2(vm(100, "a"))
+        l.runner.ram["pve2"] = 30  # 12G of 30G left is less than 34G of 60G
+        self.assertEqual(self.new(l), "pve1")
+
+    def test_only_nodes_that_can_take_it(self):
+        self.assertEqual(self.new(self.make2(vm(100, "a"), images=["pve1"])), "pve1")
+        l = self.make2()
+        del l.runner.ram["pve1"]  # cannot tell
+        self.assertEqual(self.new(l), "pve2")
+        self.assertEqual(self.new(self.make2(vm(100, "a")), "--node", "pve1"), "pve1")
+        self.assertEqual(self.new(self.make2(vm(100, "a")), "--template", "9001"), "pve1")
+
+    def test_refuses_when_full(self):
+        big = [dict(vm(100, "a"), maxmem=45 << 30), dict(vm(101, "b", "pve2"), maxmem=44 << 30)]
+        for argv in ([], ["--node", "pve1"]):
+            l = self.make2(*big)
+            with self.assertRaisesRegex(lab.LabError, "--force"):
+                self.new(l, *argv)
+            self.assertFalse([c for _, c in l.runner.calls if c[0] == "qm"])
+        self.assertEqual(self.new(self.make2(*big), "--force"), "pve2")
+        self.assertEqual(self.new(self.make2(*big), "--ram", "4G"), "pve2")
+        self.assertEqual(self.new(self.make2(*big), "--no-start"), "pve2")  # takes no RAM while off
+
+    def test_every_limit(self):
+        def attempt(setup, *argv):
+            l = self.make([vm(9001, "i", template=1, tags="lab-image")])
+            setup(l)
+            self.new(l, *argv)
+        full = lambda n: lambda l: setattr(l.runner, "disk", n)
+        attempt(full(79))
+        self.assertNotIn("warning", self.err.getvalue())
+        attempt(full(85))
+        self.assertIn("tank on pve1 is 85% full", self.err.getvalue())
+        for setup, argv, why in ((full(90), [], "disk"), (lambda l: None, ["--cores", "129"], "CPU"),
+                                 (lambda l: None, ["--ram", "51G"], "RAM"),
+                                 (lambda l: l.cfg.update(ram_ratio=0.1), [], "RAM"),
+                                 (lambda l: l.runner.lxc.append({"status": "running", "maxmem": 45 << 30}), [], "RAM")):
+            with self.assertRaisesRegex(lab.LabError, why):
+                attempt(setup, *argv)
+        attempt(lambda l: None, "--ram", "50G", "--cores", "128")  # exactly full
+        attempt(lambda l: l.runner.ram.clear())
+        self.assertIn("could not check", self.err.getvalue())
+
+    def test_start(self):
+        l = self.make([vm(100, "a", status="stopped"), dict(vm(101, "b"), maxmem=45 << 30)])
+        with self.assertRaisesRegex(lab.LabError, "does not have room"):
+            self.call(l, "start", "a")
+        self.assertFalse([c for _, c in l.runner.calls if c[0] == "qm"])
+        self.call(l, "start", "a", "--force")
+        self.assertIn(("pve1", ["qm", "start", "100"]), l.runner.calls)
+
+    def test_nodes(self):
+        l = self.make2(vm(100, "a"))
+        self.assertEqual(self.call(l, "nodes", "--json"), 0)
+        a, b = json.loads(self.out.getvalue())
+        self.assertEqual((a["running_vms"], a["more_vms"], b["more_vms"]), (1, 5, 6))
+        self.call(l, "nodes")
+        self.assertIn("8G of 50G", self.out.getvalue())
+
+    def test_commands_take_turns(self):
+        l = self.make([])
+        l.cache = os.path.join(self.dir, "c", "vms.json")
+        order = []
+
+        def other():
+            with l.one_at_a_time():
+                order.append("second")
+        with contextlib.redirect_stderr(io.StringIO()):
+            with l.one_at_a_time():
+                t = lab.threading.Thread(target=other)
+                t.start()
+                t.join(0.2)
+                order.append("first")
+            t.join(5)
+        self.assertEqual(order, ["first", "second"])
 
 
 class RunTest(Base):

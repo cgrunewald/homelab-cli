@@ -11,10 +11,12 @@ Configuration (lowest to highest precedence):
 
   {"nodes": ["pve1", "pve2", "pve3"], "ssh_user": null, "vm_user": "calvin",
    "default_template": 9000, "default_node": "pve1", "connect_timeout": 2,
-   "ssh_pubkeys": ["~/.ssh/id_ed25519.pub"], "image_packages": ["git", ...]}
+   "ssh_pubkeys": ["~/.ssh/id_ed25519.pub"], "image_packages": ["git", ...],
+   "reserve_ram": "10G", "ram_ratio": 1, "cpu_ratio": 4, "disk_warn": 80, "disk_max": 90}
 
 "lab new" clones the newest image made by "lab image build" on the node, and
-falls back to default_template.
+falls back to default_template. Without --node it picks the node with the
+largest share of RAM left; default_node wins ties.
 
   LAB_NODES=pve1,pve2   LAB_SSH_USER=root   LAB_VM_USER=calvin   LAB_CONFIG=/path/to/config.json
 
@@ -28,6 +30,7 @@ import base64
 import binascii
 import concurrent.futures
 import contextlib
+import fcntl
 import getpass
 import io
 import json
@@ -42,7 +45,7 @@ import tempfile
 import threading
 import time
 
-VERSION = "0.2.3"
+VERSION = "0.2.4"
 
 DEFAULTS = {
     "nodes": ["pve1", "pve2", "pve3"],
@@ -56,6 +59,12 @@ DEFAULTS = {
     "image_packages": ["qemu-guest-agent", "git", "gh", "curl", "jq", "ripgrep", "tmux", "unzip",
                        "xz-utils", "build-essential", "python3-venv", "docker.io", "rsync"],
     "node_major": 24,
+    # Limits for running VMs on one node; --force overrides them.
+    "reserve_ram": "10G",   # kept for Proxmox and its disk cache
+    "ram_ratio": 1.0,       # promised RAM / RAM left after the reserve
+    "cpu_ratio": 4.0,       # promised cores / CPU threads
+    "disk_warn": 80,        # percent of the storage really in use
+    "disk_max": 90,
 }
 
 IMAGE_TAG = "lab-image"      # templates made by "lab image build"
@@ -221,13 +230,24 @@ def fetch_inventory(runner, nodes, verbose=False):
 
     Returns (vms, node_status): vms deduplicated by (node, vmid);
     node_status maps configured node -> None if ok, else an error string.
+
+    The cluster list lags about 10 seconds behind, so each node's own list,
+    which does not, corrects the names, sizes and states of its VMs.
     """
     results = {}
+
+    def query_own(n):
+        try:
+            rc, out, _ = runner.run(n, ["pvesh", "get", "/nodes/%s/qemu" % n, "--output-format", "json"], timeout=30)
+            return {int(v["vmid"]): v for v in json.loads(out)} if rc == 0 else None
+        except (LabError, ValueError, TypeError, KeyError):
+            return None
 
     def query(n):
         return runner.run(n, RESOURCES_CMD, timeout=30)
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(nodes))) as ex:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, 2 * len(nodes))) as ex:
+        own = {n: ex.submit(query_own, n) for n in nodes}
         futs = {ex.submit(query, n): n for n in nodes}
         for f in concurrent.futures.as_completed(futs):
             n = futs[f]
@@ -262,6 +282,18 @@ def fetch_inventory(runner, nodes, verbose=False):
             key = (node, int(vmid))
             if key not in seen:
                 seen[key] = item
+    for n in nodes:
+        live = own[n].result()
+        if live is None or node_status[n] is not None:
+            continue
+        for key in [k for k in seen if k[0] == n and k[1] not in live]:
+            del seen[key]  # just deleted
+        for vmid, v in live.items():
+            item = dict(seen.get((n, vmid)) or {}, node=n, vmid=vmid, type="qemu",
+                        template=v.get("template") or 0, tags=v.get("tags") or "")
+            item.update({k: v[k] for k in ("name", "status", "maxmem", "maxdisk", "uptime") if k in v})
+            item["maxcpu"] = v.get("cpus", item.get("maxcpu"))
+            seen[(n, vmid)] = item
     vms = list(seen.values())
 
     failed = [n for n in nodes if node_status.get(n) is not None]
@@ -599,6 +631,58 @@ def pick_storage(storages, wanted=None):
     # Both of these make instant copy-on-write clones.
     rank = {"zfspool": 0, "lvmthin": 1}
     return min(ok, key=lambda s: (rank.get(s.get("type"), 2), -(s.get("avail") or 0)))["storage"]
+
+
+class Room:
+    """What a node has, and what its running VMs could use of it."""
+
+    def __init__(self, cfg, node, vms, status, containers, storages, storage):
+        self.node = node
+        try:
+            self.reserve = parse_size_mb(cfg["reserve_ram"]) << 20
+            ram_ratio, cpu_ratio = float(cfg["ram_ratio"]), float(cfg["cpu_ratio"])
+            self.disk_warn, self.disk_max = float(cfg["disk_warn"]), float(cfg["disk_max"])
+        except (TypeError, ValueError):
+            raise LabError("ram_ratio, cpu_ratio, disk_warn and disk_max in the config must be numbers")
+        try:
+            self.ram_total, self.ram_used = status["memory"]["total"], status["memory"]["used"]
+            self.cpus, self.load = status["cpuinfo"]["cpus"], float(status["loadavg"][0])
+        except (TypeError, KeyError, IndexError, ValueError):
+            raise LabError("%s did not report its CPU and RAM" % node)
+        running = [v for v in vms if v.get("node") == node and v.get("status") == "running" and not v.get("template")]
+        self.vms = len(running)
+        running += [c for c in containers or [] if c.get("status") == "running"]
+        self.ram = sum(v.get("maxmem") or 0 for v in running)
+        self.cores = sum(v.get("maxcpu") or v.get("cpus") or 0 for v in running)
+        self.ram_limit = max(0, int((self.ram_total - self.reserve) * ram_ratio))
+        self.core_limit = int(self.cpus * cpu_ratio)
+        disk = next((x for x in storages or [] if x.get("storage") == storage), {})
+        self.storage, self.disk_used, self.disk_total = storage, disk.get("used") or 0, disk.get("total") or 0
+
+    def disk_percent(self, extra=0):
+        return 100.0 * (self.disk_used + extra) / self.disk_total if self.disk_total else 0
+
+    def problems(self, ram=0, cores=0, disk=None):
+        """Why this does not fit. Zero, or None for disk, skips a check."""
+        out = []
+        if ram and self.ram + ram > self.ram_limit:
+            out.append("RAM: needs %s, but %s of %s is taken (%s is kept for the node)" % (
+                human_bytes(ram), human_bytes(self.ram), human_bytes(self.ram_limit), human_bytes(self.reserve)))
+        if cores and self.cores + cores > self.core_limit:
+            out.append("CPU: needs %d cores, but %d of %d are taken" % (cores, self.cores, self.core_limit))
+        if disk is not None and self.disk_percent(disk) >= self.disk_max:
+            out.append("disk: %s %s %d%% full" % (self.storage, "would be" if disk else "is", self.disk_percent(disk)))
+        return out
+
+    def free_after(self, ram):
+        return (self.ram_limit - self.ram - ram) / self.ram_total
+
+    def fits(self, ram, cores):
+        """How many more VMs of this size could run."""
+        if self.problems(disk=0):
+            return 0
+        return max(0, min([(self.ram_limit - self.ram) // ram] * bool(ram)
+                          + [(self.core_limit - self.cores) // cores] * bool(cores), default=0))
 
 
 def newest_image(vms, node):
@@ -1299,19 +1383,165 @@ class Lab:
             raise LabError("--desktop cannot be used with --no-start or --no-provision")
         if not NAME_RE.match(a.name):
             raise LabError("invalid VM name '%s' (letters, digits, . _ - ; must start alphanumeric)" % a.name)
+        with self.one_at_a_time():
+            made = self.create(a)
+        if a.no_start:
+            print("created %s (%s) on %s (not started)" % ((a.name,) + made[1::-1]))
+            return 0
+        return self.finish_new(a, *made)
+
+    # ---- placement ----
+    @contextlib.contextmanager
+    def one_at_a_time(self):
+        """Commands run at the same moment must not both take the last room."""
+        if not self.cache:
+            yield
+            return
+        os.makedirs(os.path.dirname(self.cache), exist_ok=True)
+        with open(os.path.join(os.path.dirname(self.cache), "place.lock"), "w") as f:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                eprint("waiting for another lab command to finish placing a VM...")
+                fcntl.flock(f, fcntl.LOCK_EX)
+            self._inv = None  # it may have changed while waiting
+            yield
+
+    def image_for(self, vms, node, template=None):
+        """The template a new VM on this node would use, or None."""
+        if template is None:
+            image = newest_image(vms, node)
+            if image:
+                return image
+            template = self.cfg.get("default_template", 9000)
+        return next((v for v in vms if v.get("node") == node and v.get("template")
+                     and int(v["vmid"]) == int(template)), None)
+
+    def room(self, node, vmid=None, without=None):
+        """Room on a node, and on the storage that holds the disk of vmid."""
+        vms = [v for v in self.all_vms() if without is None or (v.get("node"), str(v["vmid"])) != (node, str(without))]
+        get = lambda what: remote_json(self.runner, node, ["pvesh", "get", "/nodes/%s/%s" % (node, what),
+                                                           "--output-format", "json"])
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+            status, containers, storages = (ex.submit(get, w) for w in ("status", "lxc", "storage"))
+            config = ex.submit(get_config, self.runner, node, vmid) if vmid else None
+            storage = str(config.result().get("scsi0") or "").split(":")[0] if config else None
+            if not storage:
+                with contextlib.suppress(LabError):
+                    storage = pick_storage(storages.result() or [])
+            return Room(self.cfg, node, vms, status.result(), containers.result(), storages.result(), storage)
+
+    def rooms(self, vmids):
+        """{node: vmid} -> {node: Room, or the LabError explaining why not}"""
+        def one(node):
+            try:
+                return self.room(node, vmids[node])
+            except LabError as e:
+                return e
+        self.inventory()  # once, before the threads share it
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(vmids))) as ex:
+            return dict(zip(vmids, ex.map(one, vmids)))
+
+    def require_room(self, node, vmid, ram=0, cores=0, disk=None, force=False, without=None):
+        try:
+            room = self.room(node, vmid, without)
+        except LabError as e:
+            eprint("lab: warning: could not check the room on %s: %s" % (node, e))
+            return
+        problems = room.problems(ram, cores, disk)
+        if problems and not force:
+            raise LabError("%s does not have room:\n  %s\nStop a VM, ask for less, or use --force. See: lab nodes" % (
+                node, "\n  ".join(problems)))
+        for p in problems:
+            eprint("lab: warning: %s: %s" % (node, p))
+        if disk is not None and not problems and room.disk_percent(disk) >= room.disk_warn:
+            eprint("lab: warning: %s on %s is %d%% full" % (room.storage, node, room.disk_percent(disk)))
+
+    def place(self, a, vms, need):
+        """Pick the node with the largest share of RAM left afterwards."""
+        images = {n: self.image_for(vms, n, a.template) for n in sorted({v["node"] for v in vms if v.get("template")})}
+        images = {n: i for n, i in images.items() if i}
+        default = self.cfg.get("default_node")
+        if len(images) < 2:  # nothing to choose; the caller checks the room
+            return next(iter(images), default or self.cfg["nodes"][0])
+        fits, why, known = [], [], []
+        for n, room in self.rooms({n: i["vmid"] for n, i in images.items()}).items():
+            if isinstance(room, LabError):
+                why.append("%s: %s" % (n, room))
+                continue
+            ram, cores, disk = need(images[n])
+            entry = (-room.free_after(ram), n != default, n)
+            known.append(entry)
+            problems = room.problems(ram, cores, disk)
+            why += ["%s: %s" % (n, p) for p in problems]
+            if not problems:
+                fits.append(entry)
+        if not fits and known and not a.force:
+            raise LabError("no node has room:\n  %s\nStop a VM, ask for less, or use --force. See: lab nodes" %
+                           "\n  ".join(why))
+        best = min(fits or known, default=(0, 0, default if default in images else next(iter(images))))
+        eprint("placing %s on %s" % (a.name, best[2]))
+        return best[2]
+
+    def cmd_nodes(self, a):
+        vms, status = self.inventory()
+        up = [n for n in self.cfg["nodes"] if status.get(n) is None]
+        up += sorted({v["node"] for v in vms if v.get("node")} - set(self.cfg["nodes"]))
+        images = {n: self.image_for(vms, n) for n in up}
+        rooms = self.rooms({n: i and i["vmid"] for n, i in images.items()})
+        rows, out, sizes = [], [], set()
+        for n in self.cfg["nodes"] + [n for n in up if n not in self.cfg["nodes"]]:
+            r, image = rooms.get(n), images.get(n)
+            if not isinstance(r, Room):
+                out.append({"node": n, "online": n in up, "error": str(r) if r else status[n]})
+                rows.append([n, "unknown" if n in up else "offline"] + ["-"] * 7)
+                continue
+            more = r.fits(image.get("maxmem") or 0, image.get("maxcpu") or 0) if image else 0
+            if image:
+                sizes.add("%s cores and %s" % (image.get("maxcpu"), human_bytes(image.get("maxmem"))))
+            out.append({"node": n, "online": True, "running_vms": r.vms,
+                        "ram_promised": r.ram, "ram_limit": r.ram_limit, "ram_used": r.ram_used,
+                        "ram_total": r.ram_total, "cores_promised": r.cores, "cores_limit": r.core_limit,
+                        "cpus": r.cpus, "load": r.load, "storage": r.storage, "disk_used": r.disk_used,
+                        "disk_total": r.disk_total, "has_image": bool(image), "more_vms": more})
+            rows.append([n, "online", r.vms, "%s of %s" % (human_bytes(r.ram), human_bytes(r.ram_limit)),
+                         "%s of %s" % (human_bytes(r.ram_used), human_bytes(r.ram_total)),
+                         "%d of %d" % (r.cores, r.core_limit), "%.1f of %d" % (r.load, r.cpus),
+                         "%s %d%% of %s" % (r.storage, r.disk_percent(), human_bytes(r.disk_total)),
+                         more if image else "no image"])
+        if a.json:
+            print(json.dumps(out, indent=2))
+        else:
+            print(render_table(["NODE", "STATUS", "RUNNING", "RAM PROMISED", "RAM IN USE", "CORES PROMISED",
+                                "CPU LOAD", "DISK IN USE", "MORE VMS"], rows))
+            if sizes:
+                print("\nMORE VMS: how many default VMs still fit (%s RAM each)" % " or ".join(sorted(sizes)))
+        return 0 if up else 2
+
+    def create(self, a):
+        """Clone, configure and start a VM: (node, vmid, tags)."""
         vms, status = self.inventory()
         if status and all(s is not None for s in status.values()):
             raise LabError("no Proxmox nodes reachable")
-        node = a.node or self.cfg.get("default_node") or self.cfg["nodes"][0]
-        if a.template is not None:
-            tpl = int(a.template)
-        else:
-            image = newest_image(vms, node)
-            tpl = int(image["vmid"] if image else self.cfg.get("default_template", 9000))
+        mem_mb = parse_size_mb(a.ram) if a.ram is not None else None
+        disk_size = normalize_disk_size(a.disk) if a.disk is not None else None
+        if a.cores is not None and a.cores < 1:
+            raise LabError("--cores must be >= 1")
+
+        def need(image):
+            """(RAM, cores, disk). A VM left off takes no RAM or CPU; a linked clone starts out empty."""
+            disk = (parse_size_mb(disk_size) << 20 if disk_size else image.get("maxdisk") or 0) if a.full else 0
+            if a.no_start:
+                return 0, 0, disk
+            return mem_mb << 20 if mem_mb else image.get("maxmem") or 0, a.cores or image.get("maxcpu") or 0, disk
         dup = [v for v in vms if (v.get("name") or "").lower() == a.name.lower()]
         if dup:
             raise LabError("a VM named '%s' already exists: %s" % (
                 a.name, ", ".join("%s:%s" % (v.get("node"), v.get("vmid")) for v in dup)))
+        node = a.node or self.place(a, vms, need)
+        image = None if a.template is not None else newest_image(vms, node)
+        tpl = int(a.template if a.template is not None else image["vmid"] if image
+                  else self.cfg.get("default_template", 9000))
         if a.vmid is not None:
             vmid = int(a.vmid)
             if vmid < 100:
@@ -1330,12 +1560,9 @@ class Lab:
             raise LabError("VM %s (%s) is not a template" % (tpl, tpl_vm[0].get("name")))
         tpl_node = tpl_vm[0].get("node") or node
 
-        # validate options before touching anything
-        mem_mb = parse_size_mb(a.ram) if a.ram is not None else None
-        disk_size = normalize_disk_size(a.disk) if a.disk is not None else None
         new_tags = sorted(set(split_tags(a.tags))) if a.tags else []
-        if a.cores is not None and a.cores < 1:
-            raise LabError("--cores must be >= 1")
+        ram, cores, disk = need(tpl_vm[0])
+        self.require_room(node, tpl if tpl_node == node else None, ram, cores, disk, a.force)
 
         clone = ["qm", "clone", str(tpl), str(vmid), "--name", a.name]
         if tpl_node != node:
@@ -1362,10 +1589,11 @@ class Lab:
             if rc != 0:
                 eprint("lab: warning: disk resize failed: " + (err or out).strip())
 
-        if a.no_start:
-            print("created %s (%s) on %s (not started)" % (a.name, vmid, node))
-            return 0
-        check(self.runner, node, ["qm", "start", str(vmid)], timeout=120)
+        if not a.no_start:
+            check(self.runner, node, ["qm", "start", str(vmid)], timeout=120)
+        return node, vmid, new_tags
+
+    def finish_new(self, a, node, vmid, new_tags):
         eprint("started %s (%s) on %s; waiting for IP..." % (a.name, vmid, node))
         ips = wait_for_ip(self.runner, node, vmid, timeout=a.wait)
         if ips:
@@ -1395,13 +1623,15 @@ class Lab:
         host = remote_json(self.runner, node, ["pvesh", "get", "/nodes/%s/status" % node,
                                                "--output-format", "json"]) or {}
         gb = lambda mb: human_bytes(mb * 1024 * 1024)
-        sets, changes, disk = [], [], None
+        sets, changes, disk, need = [], [], None, {}
 
         # Check everything before changing anything.
         if a.cores is not None:
             old, cpus = int(cfg.get("cores") or 1), (host.get("cpuinfo") or {}).get("cpus")
             if a.cores < 1 or (cpus and a.cores > cpus):
                 raise LabError("--cores must be 1 to %s on %s" % (cpus or "the node's CPU count", node))
+            if a.cores > old and running:
+                need["cores"] = a.cores
             if a.cores != old:
                 sets += ["--cores", str(a.cores)]
                 changes.append("cores %s -> %s" % (old, a.cores))
@@ -1412,11 +1642,8 @@ class Lab:
                 raise LabError("--ram must be at least 512M")
             if total and new >= total:
                 raise LabError("%s has only %s of RAM" % (node, gb(total)))
-            others = sum((o.get("maxmem") or 0) // (1024 * 1024) for o in self.all_vms()
-                         if o.get("node") == node and o.get("status") == "running" and str(o["vmid"]) != vmid)
-            if total and others + new > total:
-                eprint("lab: warning: running VMs on %s could use %s of its %s RAM" % (
-                    node, gb(others + new), gb(total)))
+            if new > old and running:
+                need["ram"] = new << 20
             if new != old:
                 sets += ["--memory", str(new)]
                 changes.append("RAM %s -> %s" % (gb(old), gb(new)))
@@ -1428,11 +1655,13 @@ class Lab:
             if new < old:
                 raise LabError("disks can only grow; %s already has %s" % (name, gb(old)))
             if new > old:
-                disk = "%dM" % new
+                disk, need["disk"] = "%dM" % new, 0
                 changes.append("disk %s -> %s" % (gb(old), gb(new)))
         if not changes:
             print("%s already has that size" % name)
             return 0
+        if need:  # "lab start" checks a VM that is off
+            self.require_room(node, vmid, force=a.force, without=vmid, **need)
 
         if sets:
             check(self.runner, node, ["qm", "set", vmid] + sets)
@@ -2157,11 +2386,13 @@ class Lab:
 
     # ---- power ----
     def cmd_start(self, a):
-        v = self.find(a.target, a.node)
-        if v.get("status") == "running":
-            print("%s is already running" % v.get("name"))
-            return 0
-        check(self.runner, v["node"], ["qm", "start", str(v["vmid"])], timeout=120)
+        with self.one_at_a_time():
+            v = self.find(a.target, a.node)
+            if v.get("status") == "running":
+                print("%s is already running" % v.get("name"))
+                return 0
+            self.require_room(v["node"], v["vmid"], v.get("maxmem") or 0, v.get("maxcpu") or 0, 0, a.force)
+            check(self.runner, v["node"], ["qm", "start", str(v["vmid"])], timeout=120)
         print("started %s (%s) on %s" % (v.get("name"), v["vmid"], v["node"]))
         self.push_after_boot(v)
         return 0
@@ -2181,8 +2412,15 @@ class Lab:
         return 0
 
     def cmd_reboot(self, a):
-        v = self.find(a.target, a.node)
-        check(self.runner, v["node"], ["qm", "reboot", str(v["vmid"])], timeout=180)
+        with self.one_at_a_time():
+            v = self.find(a.target, a.node)
+            # A reboot applies an earlier resize, which may no longer fit.
+            cfg = get_config(self.runner, v["node"], v["vmid"])
+            ram, cores = parse_size_mb(cfg.get("memory") or 512) << 20, int(cfg.get("cores") or 1)
+            ram, cores = ram if ram > (v.get("maxmem") or 0) else 0, cores if cores > (v.get("maxcpu") or 0) else 0
+            if ram or cores:
+                self.require_room(v["node"], v["vmid"], ram, cores, force=a.force, without=v["vmid"])
+            check(self.runner, v["node"], ["qm", "reboot", str(v["vmid"])], timeout=180)
         print("rebooted %s (%s) on %s" % (v.get("name"), v["vmid"], v["node"]))
         self.push_after_boot(v)
         return 0
@@ -2277,6 +2515,9 @@ def build_parser():
     s.add_argument("--ips", action="store_true", help="fetch live IPv4s via guest agent")
     s.add_argument("--json", action="store_true", help="JSON output")
 
+    s = sub.add_parser("nodes", help="show how much room each Proxmox node has")
+    s.add_argument("--json", action="store_true", help="JSON output")
+
     s = sub.add_parser("info", help="show details for one VM")
     s.add_argument("target")
     target_opts(s)
@@ -2284,7 +2525,7 @@ def build_parser():
 
     s = sub.add_parser("new", help="clone a VM from a template")
     s.add_argument("name")
-    s.add_argument("--node", help="node to create on (default: default_node)")
+    s.add_argument("--node", help="node to create on (default: the one with the most room)")
     s.add_argument("--template", type=int, help="template VMID (default: newest lab image on the node)")
     s.add_argument("--vmid", type=int, help="VMID to use (default: next free >= 100)")
     s.add_argument("--cores", type=int, help="number of CPU cores")
@@ -2294,6 +2535,7 @@ def build_parser():
     s.add_argument("--note", help="description/note")
     s.add_argument("--full", action="store_true", help="full clone instead of linked clone")
     s.add_argument("--no-start", action="store_true", help="do not start after creating")
+    s.add_argument("--force", action="store_true", help="create it even if the node has no room")
     s.add_argument("--wait", type=int, default=45, help="seconds to wait for guest IP (default 45)")
 
     s.add_argument("--no-provision", action="store_true", help="do not install tools and keys")
@@ -2309,6 +2551,7 @@ def build_parser():
     s.add_argument("--ram", help="e.g. 16G")
     s.add_argument("--disk", help="new total size, e.g. 120G; disks can only grow")
     s.add_argument("--reboot", action="store_true", help="reboot without asking, if cores or RAM changed")
+    s.add_argument("--force", action="store_true", help="resize it even if the node has no room")
 
     s = sub.add_parser("image", help="build or list VM images: build | ls")
     s.add_argument("action", choices=["build", "ls"])
@@ -2375,6 +2618,7 @@ def build_parser():
         s = sub.add_parser(name, help=hlp)
         s.add_argument("target")
         target_opts(s)
+        s.add_argument("--force", action="store_true", help=name + " it even if the node has no room")
 
     s = sub.add_parser("stop", help="gracefully shut down a VM (qm shutdown)")
     s.add_argument("target")

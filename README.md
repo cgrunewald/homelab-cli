@@ -23,6 +23,7 @@ Host pve1 pve2 pve3
 - `lab info <target> [--json]`
 - `lab image build [--node pve1] [--storage tank] [--disk 60G]` / `lab image ls`
 - `lab new <name> [--node pve1] [--template 9000] [--cores 4] [--ram 8G] [--disk 60G] [--tags a,b] [--note "..."] [--no-provision] [--desktop]`
+- `lab nodes [--json]`: how much room each node has
 - `lab resize <target> [--cores 8] [--ram 16G] [--disk 120G] [--reboot]`: disks can only grow; cores and RAM need a reboot
 - `lab provision <target>`: install tools and keys; safe to run again
 - `lab upgrade <target> | --all`: update `sr` and every agent CLI
@@ -70,6 +71,23 @@ added again.
 On a VM, `claude` and `codex` run through `sr`, in a shell or as
 `lab ssh api-1 -- claude`. Use `command claude` to bypass `sr`. `lab ssh`
 checks each VM's host key through Proxmox, so reused IPs cause no warnings.
+
+### Placement and limits
+
+Without `--node`, `lab new` picks the node with the largest share of RAM left,
+among those that are online, have an image and have room. Build an image on a
+new node with `lab image build --node pve2` before it can be picked.
+
+`lab new`, `start`, `resize` and `reboot` refuse to go past these limits unless
+you add `--force`. Only running VMs and containers count towards RAM and CPU.
+
+| Limit | Default | Setting in `~/.config/lab/config.json` |
+|---|---|---|
+| RAM | the node's total, less 10G for Proxmox and ZFS | `reserve_ram`, `ram_ratio` (1) |
+| CPU | 4 cores promised per CPU thread | `cpu_ratio` |
+| Disk really in use | warn at 80%, refuse at 90% | `disk_warn`, `disk_max` |
+
+VMs started by Proxmox itself, at boot or from its web page, are not checked.
 
 ### Tab completion
 
