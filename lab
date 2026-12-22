@@ -27,7 +27,9 @@ import argparse
 import base64
 import binascii
 import concurrent.futures
+import contextlib
 import getpass
+import io
 import json
 import os
 import re
@@ -40,7 +42,7 @@ import tempfile
 import threading
 import time
 
-VERSION = "0.2.2"
+VERSION = "0.2.3"
 
 DEFAULTS = {
     "nodes": ["pve1", "pve2", "pve3"],
@@ -1125,12 +1127,15 @@ class Lab:
         self.verbose = verbose
         self.runner = runner or Runner(cfg, verbose)
         self._inv = None
+        self.cache = None  # file where tab completion finds the VM list
         self.keys = Keys()
         self.gh = gh
 
     def inventory(self):
         if self._inv is None:
             self._inv = fetch_inventory(self.runner, self.cfg["nodes"], self.verbose)
+            if self.cache and None in self._inv[1].values():
+                write_cache(self.cache, self.cfg["nodes"], self._inv[0])
         return self._inv
 
     def all_vms(self):
@@ -1141,6 +1146,25 @@ class Lab:
         if not vms and status and all(s is not None for s in status.values()):
             raise LabError("no Proxmox nodes reachable")
         return resolve(vms, target, node)
+
+    # ---- completion ----
+    def cmd_completion(self, a):
+        shell = a.shell or os.path.basename(os.environ.get("SHELL", ""))
+        if shell not in COMPLETION_SCRIPTS:
+            raise LabError("name your shell: lab completion fish|zsh|bash")
+        script = COMPLETION_SCRIPTS[shell]
+        if not a.install:
+            print(script, end="")
+            return 0
+        if shell != "fish":
+            raise LabError('add this line to ~/.%src: eval "$(lab completion %s)"' % (shell, shell))
+        data = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+        path = os.path.join(data, "fish", "vendor_completions.d", "lab.fish")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(script)
+        print("installed %s; open a new shell to use it" % path)
+        return 0
 
     # ---- ls ----
     def cmd_ls(self, a):
@@ -2256,14 +2280,14 @@ def build_parser():
     s = sub.add_parser("info", help="show details for one VM")
     s.add_argument("target")
     target_opts(s)
-    s.add_argument("--json", action="store_true")
+    s.add_argument("--json", action="store_true", help="JSON output")
 
     s = sub.add_parser("new", help="clone a VM from a template")
     s.add_argument("name")
     s.add_argument("--node", help="node to create on (default: default_node)")
     s.add_argument("--template", type=int, help="template VMID (default: newest lab image on the node)")
     s.add_argument("--vmid", type=int, help="VMID to use (default: next free >= 100)")
-    s.add_argument("--cores", type=int)
+    s.add_argument("--cores", type=int, help="number of CPU cores")
     s.add_argument("--ram", help="e.g. 8G, 8192M")
     s.add_argument("--disk", help="grow scsi0 to e.g. 60G")
     s.add_argument("--tags", help="comma-separated tags")
@@ -2281,7 +2305,7 @@ def build_parser():
     s = sub.add_parser("resize", help="change a VM's cores, RAM or disk size")
     s.add_argument("target")
     target_opts(s)
-    s.add_argument("--cores", type=int)
+    s.add_argument("--cores", type=int, help="number of CPU cores")
     s.add_argument("--ram", help="e.g. 16G")
     s.add_argument("--disk", help="new total size, e.g. 120G; disks can only grow")
     s.add_argument("--reboot", action="store_true", help="reboot without asking, if cores or RAM changed")
@@ -2363,7 +2387,11 @@ def build_parser():
     s.add_argument("snap", nargs="?")
     target_opts(s)
     s.add_argument("--desc", help="snapshot description (create)")
-    s.add_argument("--json", action="store_true")
+    s.add_argument("--json", action="store_true", help="JSON output")
+
+    s = sub.add_parser("completion", help="set up tab completion for fish, zsh or bash")
+    s.add_argument("shell", nargs="?", choices=["fish", "zsh", "bash"], help="default: your login shell")
+    s.add_argument("--install", action="store_true", help="install it (fish), or show the line to add (zsh, bash)")
 
     s = sub.add_parser("rm", help="stop and destroy a VM")
     s.add_argument("target")
@@ -2389,8 +2417,451 @@ def find_subcommand(argv):
     return None
 
 
+# --------------------------------------------------------------------------
+# Tab completion
+# --------------------------------------------------------------------------
+# The shell passes the words typed so far to "lab __complete", which reads the
+# parser above, so new commands and options complete without extra work here.
+# It prints "files" or "-" (whether local files fit too), then one
+# "value<TAB>description" per line.
+
+COMPLETION_SCRIPTS = {
+    "fish": r"""# Tab completion for lab. Written by "lab completion fish".
+function __lab_complete
+    set -l words (commandline -xpc 2>/dev/null; or commandline -opc)
+    set -l cur (commandline -ct)
+    set -l plain (string unescape -- "$cur"; or echo -- "$cur")
+    set -l out (command lab __complete fish $words[2..-1] "$plain" 2>/dev/null)
+    test "$out[1]" = files; and __fish_complete_path "$cur"
+    printf '%s\n' $out[2..-1]
+end
+complete -c lab -e
+complete -c lab -f -k -a '(__lab_complete)'
+""",
+    "zsh": r"""# Tab completion for lab. Written by "lab completion zsh".
+_lab() {
+  local -a out more done_
+  local line value
+  out=("${(@f)$(command lab __complete zsh "${(@Q)words[2,CURRENT]}" 2>/dev/null)}")
+  for line in "${(@)out[2,-1]}"; do
+    [[ -n $line ]] || continue
+    value=${line%%$'\t'*}
+    line="${value//:/\\:}:${line#*$'\t'}"
+    if [[ $value == *[:/=] ]]; then more+=("$line"); else done_+=("$line"); fi
+  done
+  (( $#done_ )) && _describe -V lab done_
+  (( $#more )) && _describe -V lab more -S ''
+  [[ $out[1] == files ]] && _files
+}
+(( $+functions[compdef] )) || { autoload -Uz compinit && compinit; }
+compdef _lab lab
+""",
+    "bash": r"""# Tab completion for lab. Written by "lab completion bash".
+_lab() {
+  local line cur head out value i=0 IFS=$' \t\n'
+  local -a words
+  line=${COMP_LINE:0:COMP_POINT}
+  read -a words <<< "$line"  # without -r, so "my\ dir" is one word
+  cur=
+  case $line in *[[:space:]]) ;; *) cur=${words[${#words[@]}-1]}; unset "words[${#words[@]}-1]";; esac
+  # Bash replaces only the part after the last ":" or "=".
+  head=${cur%"${cur##*[:=]}"}
+  COMPREPLY=()
+  while IFS= read -r out; do
+    if [ $((i++)) = 0 ]; then
+      if [ "$out" = files ]; then
+        type compopt >/dev/null 2>&1 && compopt -o filenames
+        while IFS= read -r out; do COMPREPLY+=("$out"); done < <(compgen -f -- "$cur")
+      fi
+      continue
+    fi
+    value=${out%%$'\t'*}
+    case $value in *[:/=]) type compopt >/dev/null 2>&1 && compopt -o nospace;; esac
+    # The second Tab lists the choices, so there is room for descriptions.
+    if [ "$COMP_TYPE" = 63 ] && [ "$value" != "${out#*$'\t'}" ]; then
+      out=$(printf '%-18s (%s)' "${value#"$head"}" "${out#*$'\t'}")
+    else
+      out=${value#"$head"}
+      case $out in *[[:space:]\'\"\$\&\;\(\)]*) out=$(printf %q "$out");; esac
+    fi
+    COMPREPLY+=("$out")
+  done < <(command lab __complete bash "${words[@]:1}" "$cur" 2>/dev/null)
+  if [ ${#COMPREPLY[@]} = 1 ]; then COMPREPLY[0]=${COMPREPLY[0]%%  *(*}; fi
+}
+complete -o nosort -F _lab lab 2>/dev/null || complete -F _lab lab
+""",
+}
+
+# After these, the saved VM list is out of date.
+CHANGES_VMS = {"new", "resize", "image", "provision", "tag", "start", "stop", "reboot", "snap", "rm"}
+CACHE_FRESH = 15  # seconds; an older list is still used, but refreshed in the background
+
+ACTION_HELP = {
+    "image": {"build": "build a new VM image", "ls": "list images"},
+    "keys": {"ls": "list the logins VMs get", "setup": "set up logins from your sr accounts",
+             "add": "add or renew one login", "rm": "forget a login on this Mac"},
+    "secrets": {"ls": "list secrets and who has them", "set": "save a secret in the Keychain",
+                "rm": "delete a secret", "grant": "give a VM secrets", "revoke": "take secrets from a VM",
+                "push": "send a VM its secrets again"},
+    "snap": {"ls": "list snapshots", "create": "take a snapshot", "rollback": "return to a snapshot",
+             "rm": "delete a snapshot"},
+    "completion": {"fish": "", "zsh": "", "bash": ""},
+}
+PROVIDER_HELP = {"github": "GitHub login for git and gh", "claude": "Claude subscription login",
+                 "codex": "Codex login, lent to one VM at a time"}
+REMOTE_COMMANDS = [("claude", "Claude Code, through sr"), ("codex", "Codex, through sr"), ("sr", "agent accounts"),
+                   ("gh", "GitHub CLI"), ("git", ""), ("docker", ""), ("tmux", ""), ("lab-run", "use granted secrets")]
+# Values only the user can know.
+FREE_TEXT = {"ssh_user", "vmid", "name", "note", "wait", "user", "text", "desc"}
+
+LIST_DIR = r"""
+cd
+case $DIR in "~/"*) DIR=$HOME/${DIR#"~/"};; esac
+ls -1ApL -- "${DIR:-.}" 2>/dev/null | head -n 500
+"""
+
+
+def cache_path():
+    base = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+    return os.path.join(base, "lab", "vms.json")
+
+
+def write_cache(path, nodes, vms):
+    with contextlib.suppress(OSError):  # only completion needs it
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = "%s.%d" % (path, os.getpid())
+        with open(tmp, "w") as f:
+            json.dump({"nodes": nodes, "vms": vms}, f)
+        os.replace(tmp, path)
+
+
+class Completer:
+    def __init__(self, lab):
+        self.lab = lab
+        self.files = False
+
+    # ---- where the cursor is ----
+    def complete(self, words, cur):
+        """[(value, description)] for the word being typed."""
+        parser = build_parser()
+        sub = next(x for x in parser._actions if isinstance(x, argparse._SubParsersAction))
+        i = find_subcommand(words)
+        if i is None:
+            if words and words[-1] in GLOBAL_VALUE_OPTS:
+                return self.values("", words[-1].lstrip("-").replace("-", "_"), cur)
+            if cur.startswith("-"):
+                return self.options(parser, set(words))
+            return [(x.dest, x.help or "") for x in sub._choices_actions]
+        self.cmd = words[i]
+        if self.cmd not in sub.choices:
+            return []
+        sp, rest = sub.choices[self.cmd], words[i + 1:]
+        if "--" in rest and self.cmd in ("ssh", "run"):
+            return REMOTE_COMMANDS if rest[-1] == "--" else []
+
+        self.pos, self.opts, pending = [], {}, None
+        for w in rest:
+            name, eq, value = w.partition("=")
+            if pending:
+                self.opts[pending.dest], pending = w, None
+            elif name in sp._option_string_actions:
+                act = sp._option_string_actions[name]
+                self.opts[act.dest] = value
+                pending = act if act.nargs != 0 and not eq else None
+            else:
+                self.pos.append(w)
+        if pending:
+            return self.values(self.cmd, pending.dest, cur, pending.choices)
+        name, eq, value = cur.partition("=")
+        act = sp._option_string_actions.get(name)
+        if eq and act:
+            return [(name + "=" + v, d) for v, d in self.values(self.cmd, act.dest, value, act.choices)]
+
+        options = self.options(sp, self.opts)
+        found = []
+        slot = self.slot(sp)
+        if slot and (not cur.startswith("-") or (self.cmd, slot.dest) == ("tag", "specs")):
+            found = self.values(self.cmd, slot.dest, cur, slot.choices)
+        if cur.startswith("-"):
+            return found + options
+        # With nothing to suggest, show the options instead of silence.
+        if not found and not cur and not self.files:
+            return [o for o in options if o[0] != "--help"]
+        return found
+
+    def slot(self, sp):
+        n = len(self.pos)
+        for act in sp._get_positional_actions():
+            if act.nargs in ("*", "+") or n == 0:
+                return act
+            n -= 1
+        return None
+
+    def options(self, parser, used):
+        out = []
+        for act in parser._actions:
+            if not act.option_strings:
+                continue
+            if (act.dest in used or set(act.option_strings) & set(used)) and not isinstance(act, argparse._AppendAction):
+                continue
+            out.append((act.option_strings[-1], act.help or ""))
+        return sorted(out, key=lambda o: o[0] == "--help")
+
+    # ---- what fits there ----
+    def values(self, cmd, dest, cur, choices=None):
+        fn = getattr(self, "%s_%s" % (cmd, dest), None) or getattr(self, "any_" + dest, None)
+        if fn:
+            return fn(cur)
+        help_ = PROVIDER_HELP if dest == "provider" else ACTION_HELP.get(cmd, {})
+        return [(c, help_.get(c, "")) for c in choices or []]
+
+    def vms(self):
+        path, nodes = self.lab.cache, self.lab.cfg["nodes"]
+        if not path:
+            return self.lab.all_vms()
+        try:
+            with open(path) as f:
+                d = json.load(f)
+            age = time.time() - os.path.getmtime(path)
+            if d["nodes"] != nodes:
+                raise ValueError
+        except (OSError, ValueError, KeyError, TypeError):
+            vms, status = self.lab.inventory()
+            if None not in status.values():
+                write_cache(path, nodes, [])  # do not make every Tab wait for offline nodes
+            return vms
+        if not 0 <= age < CACHE_FRESH:
+            os.utime(path)  # one refresh at a time
+            subprocess.Popen([sys.executable, os.path.abspath(__file__), "__complete", "refresh"],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+        return d["vms"]
+
+    def pick(self, cur="", status=None, templates=False, suffix=""):
+        out = []
+        for v in self.vms():
+            template = bool(v.get("template"))
+            if (template and not templates) or (status and v.get("status") != status):
+                continue
+            if getattr(self, "opts", {}).get("node") not in (None, v.get("node")):
+                continue
+            about = ["template" if template else v.get("status") or "?", v.get("node") or "?",
+                     "%s cores" % v.get("maxcpu"), human_bytes(v.get("maxmem"))]
+            tags = ",".join(vm_tags(v))
+            about += [tags] if tags else []
+            name, vmid = v.get("name") or str(v["vmid"]), str(v["vmid"])
+            if cur.isdigit():
+                name, about = vmid, [name] + about
+            out.append((name + suffix, ", ".join(about)))
+        return sorted(out)
+
+    def vm(self):
+        try:
+            return resolve(self.vms(), self.pos[0], self.opts.get("node"))
+        except (LabError, IndexError):
+            return {}
+
+    def nodes(self):
+        return [(n, "Proxmox node") for n in self.lab.cfg["nodes"]]
+
+    @staticmethod
+    def comma(cur, items):
+        head, chosen = cur[:cur.rfind(",") + 1], cur.split(",")[:-1]
+        return [(head + v, d) for v, d in items if v not in chosen]
+
+    def tags(self):
+        count = {}
+        for v in self.vms():
+            for t in vm_tags(v):
+                count[t] = count.get(t, 0) + 1
+        return [(t, "tag on %d VM%s" % (n, "" if n == 1 else "s")) for t, n in sorted(count.items())]
+
+    def any_target(self, cur):
+        return self.pick(cur)
+
+    def any_node(self, cur):
+        return self.nodes()
+
+    def any_nodes(self, cur):
+        return self.comma(cur, self.nodes())
+
+    def any_tag(self, cur):
+        return self.tags()
+
+    def any_tags(self, cur):
+        return self.comma(cur, self.tags())
+
+    def any_sr_from(self, cur):
+        self.files = True
+        return []
+
+    def any_cores(self, cur):
+        now = self.vm().get("maxcpu") if self.cmd == "resize" else None
+        return [(str(n), "current" if n == now else "cores") for n in (1, 2, 4, 8, 12, 16)]
+
+    def any_ram(self, cur):
+        now = self.vm().get("maxmem") if self.cmd == "resize" else None
+        return [("%dG" % n, "current" if now == n << 30 else "RAM") for n in (2, 4, 8, 16, 32)]
+
+    def any_disk(self, cur):
+        now = self.vm().get("maxdisk") or 0 if self.cmd == "resize" else 0
+        about = "total size, now " + human_bytes(now) if now else "disk size"
+        return [("%dG" % n, about) for n in (60, 80, 120, 200, 500) if n << 30 > now]
+
+    def info_target(self, cur):
+        return self.pick(cur, templates=True)
+
+    tag_target = note_target = info_target
+
+    def start_target(self, cur):
+        return self.pick(cur, status="stopped")
+
+    def stop_target(self, cur):
+        return self.pick(cur, status="running")
+
+    reboot_target = provision_target = upgrade_target = stop_target
+
+    def ssh_target(self, cur):
+        return self.pick(cur, status="running") + self.nodes()
+
+    def ssh_cmd(self, cur):
+        return [("--", "then a command to run there")] if len(self.pos) == 1 else []
+
+    def run_targets(self, cur):
+        end = [("--", "then the command to run")]
+        if self.opts.keys() & {"all", "tag"}:
+            return end
+        left = [x for x in self.ssh_target(cur) if x[0] not in self.pos]
+        return (end if self.pos else []) + left
+
+    def desktop_args(self, cur):
+        if self.pos and (self.pos[0] != "setup" or len(self.pos) > 1):
+            return []
+        return ([] if self.pos else [("setup", "install a desktop on a VM")]) + self.pick(cur, status="running")
+
+    def new_template(self, cur):
+        return [(str(v["vmid"]), "%s on %s" % (v.get("name"), v.get("node")))
+                for v in self.vms() if v.get("template") and self.opts.get("node") in (None, v.get("node"))]
+
+    def image_storage(self, cur):
+        node = self.opts.get("node") or self.lab.cfg.get("default_node")
+        data = remote_json(self.lab.runner, node, ["pvesh", "get", "/nodes/%s/storage" % node,
+                                                   "--output-format", "json"]) or []
+        return [(s["storage"], "%s, %s free" % (s.get("type"), human_bytes(s.get("avail")))) for s in data
+                if s.get("active") and "images" in (s.get("content") or "").split(",")]
+
+    def tag_specs(self, cur):
+        have = vm_tags(self.vm())
+        add = [("+" + t, "add; " + d) for t, d in self.tags() if t not in have]
+        remove = [("-" + t, "remove") for t in have]
+        found = [x for x in add + remove if x[0] not in self.pos]
+        if cur and cur[0] not in "+-":
+            return self.comma(cur, self.tags())
+        return [x for x in found if x[0].startswith(cur[:1])]
+
+    def snap_snap(self, cur):
+        if self.pos[1] not in ("rollback", "rm"):
+            return []
+        v = self.vm()
+        return [(s["name"], ((s.get("description") or "").strip().splitlines() or [
+            time.strftime("%Y-%m-%d %H:%M", time.localtime(s.get("snaptime") or 0))])[0])
+            for s in reversed(self.lab.snapshots(v["node"], v["vmid"]))] if v else []
+
+    def keys_provider(self, cur):
+        return list(PROVIDER_HELP.items()) if self.pos[0] in ("add", "rm") else []
+
+    def keys_name(self, cur):
+        action, provider = self.pos[:2]
+        if provider not in ("claude", "codex"):
+            return []
+        have = self.lab.keys.load()[provider]
+        out = [(n, "saved" if action == "rm" else "renew this login") for n in sorted(have)]
+        if (action, provider) == ("add", "claude"):
+            names = ["main" if n == "default" else n for n in self.lab.sr_accounts("claude")]
+            out += [(n, "account in sr") for n in names if n not in have]
+        return out
+
+    def secrets_args(self, cur):
+        action, given = self.pos[0], self.pos[1:]
+        have = self.lab.keys.load()["secrets"]
+        if action in ("set", "rm"):
+            return [] if given else [(n, "granted to " + (", ".join(sorted(vms.values())) or "no VM"))
+                                     for n, vms in sorted(have.items())]
+        if action not in ("grant", "revoke", "push"):
+            return []
+        if not given:
+            return self.pick(cur)
+        if action == "push":
+            return []
+        # Grants are recorded by VM name as well as by its unique ID.
+        name = (resolve(self.vms(), given[0], self.opts.get("node")).get("name") or "").lower()
+        return [(n, "secret") for n, vms in sorted(have.items()) if n not in given
+                and (name in [x.lower() for x in vms.values()]) == (action == "revoke")]
+
+    def on_vm(self, v, script):
+        """Run a script, remembering where the VM is so the next Tab is quick.
+
+        SSH still checks the remembered host key, so a wrong entry only fails.
+        """
+        path = self.lab.cache and os.path.join(os.path.dirname(self.lab.cache), "where.json")
+        name, known = "%s/%s" % (v["node"], v["vmid"]), {}
+        with contextlib.suppress(OSError, ValueError, TypeError, AttributeError):
+            with open(path) as f:
+                known = {k: x for k, x in json.load(f).items() if 0 <= time.time() - x[2] < 300}
+        if name in known:
+            rc, out, _ = self.lab.runner.vm(known[name][0], known[name][1], "bash -s", script, timeout=3)
+            if rc != 255:
+                return rc, out
+        ip, key = self.lab.locate(v, need_key=True)
+        rc, out, _ = self.lab.runner.vm(ip, key, "bash -s", script, timeout=8)
+        if path and rc != 255:
+            with contextlib.suppress(OSError):
+                write_private(path, json.dumps(dict(known, **{name: [ip, key, time.time()]})))
+        return rc, out
+
+    def cp_source(self, cur):
+        name, path = split_endpoint(cur)
+        if name is None:
+            self.files = True
+            looks_local = "/" in cur or cur.startswith((".", "~"))
+            return [] if looks_local else self.pick(status="running", suffix=":")
+        folder, base = path[:path.rfind("/") + 1], path[path.rfind("/") + 1:]
+        rc, out = self.on_vm(resolve(self.vms(), name), script_with(LIST_DIR, DIR=folder).encode())
+        return [("%s:%s%s" % (name, folder, f), "folder" if f.endswith("/") else "file")
+                for f in (out.splitlines() if rc == 0 else [])
+                if base.startswith(".") or not f.startswith(".")]
+
+    cp_dest = cp_source
+
+
+def complete_main(argv, runner=None):
+    """lab __complete <shell> <words...> <word being typed>"""
+    out = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):  # never write over the prompt
+            lab = Lab(load_config(), runner=runner)
+            lab.cache = cache_path() if runner is None else None
+            if argv == ["refresh"]:
+                lab.inventory()
+                return 0
+            shell, words, cur = argv[0], argv[1:-1], argv[-1]
+            c = Completer(lab)
+            found = c.complete(words, cur)
+            print("files" if c.files else "-", file=out)
+            for value, about in found:
+                # fish and zsh match for themselves, more loosely.
+                if shell != "bash" or value.startswith(cur):
+                    print("%s\t%s" % (value, " ".join(about.split())), file=out)
+    except Exception:
+        return 1
+    print(out.getvalue(), end="")
+    return 0
+
+
 def main(argv=None, runner=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["__complete"]:
+        return complete_main(argv[1:], runner)
     parser = build_parser()
     idx = find_subcommand(argv)
     subcmd = argv[idx] if idx is not None else None
@@ -2435,8 +2906,13 @@ def main(argv=None, runner=None):
         if a.ssh_user is not None:
             cfg["ssh_user"] = a.ssh_user or None
         lab = Lab(cfg, runner=runner, verbose=a.verbose)
-        fn = getattr(lab, "cmd_" + a.command)
-        return fn(a) or 0
+        lab.cache = cache_path() if runner is None else None
+        try:
+            return getattr(lab, "cmd_" + a.command)(a) or 0
+        finally:
+            if lab.cache and a.command in CHANGES_VMS:
+                with contextlib.suppress(OSError):
+                    os.unlink(lab.cache)
     except LabError as e:
         eprint("lab: %s" % e)
         return 1

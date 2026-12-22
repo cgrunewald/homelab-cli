@@ -32,6 +32,7 @@ Host pve1 pve2 pve3
 - `lab desktop <target>` / `lab desktop setup <target>`: open a VM's desktop on the Mac, or install one
 - `lab run <name>... | --all | --tag T -- cmd...`: run a command on VMs or nodes; several run at once
 - `lab cp <src> <dst>`: a VM side is `name:path`. VM to VM goes directly, with a key that works once for one directory
+- `lab completion [fish | zsh | bash] [--install]`: set up tab completion
 - `lab tag <target> [+a | -b | a,b]`
 - `lab note <target> ["text" | --clear]`
 - `lab start|stop|reboot <target>`
@@ -69,6 +70,21 @@ added again.
 On a VM, `claude` and `codex` run through `sr`, in a shell or as
 `lab ssh api-1 -- claude`. Use `command claude` to bypass `sr`. `lab ssh`
 checks each VM's host key through Proxmox, so reused IPs cause no warnings.
+
+### Tab completion
+
+```bash
+lab completion fish --install           # fish
+eval "$(lab completion zsh)"            # add to ~/.zshrc
+eval "$(lab completion bash)"           # add to ~/.bashrc
+```
+
+Tab shows what fits next, with descriptions: commands, options, VMs (only
+stopped ones for `lab start`), tags, snapshots, secret names, and files on a VM
+for `lab cp api-1:`. Where there is nothing to pick, it lists the options.
+
+VM names come from a list saved in `~/.cache/lab`, refreshed in the background,
+so a VM made on another machine can take a second Tab to appear.
 
 ### Desktop
 

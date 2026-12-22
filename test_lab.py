@@ -4,6 +4,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import tempfile
 import types
 import unittest
@@ -351,6 +352,134 @@ class DesktopTest(Base):
     def test_scripts_parse(self):
         for s in (lab.DESKTOP_SETUP, lab.DESKTOP_OPEN, lab.DESKTOP_SESSION):
             self.assertEqual(lab.subprocess.run(["bash", "-n"], input=s, text=True).returncode, 0)
+
+
+class CompletionTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.l = self.make([vm(100, "api", tags="web;db"), vm(101, "off", status="stopped", tags="db"),
+                            vm(9000, "tpl", template=1)])
+
+    def tab(self, line):
+        """Values offered at the end of the line."""
+        *words, cur = line.split(" ")
+        self.c = lab.Completer(self.l)
+        return [v for v, _ in self.c.complete(words, cur)]
+
+    def test_every_option_is_explained_and_completes(self):
+        sub = next(x for x in lab.build_parser()._actions if isinstance(x, lab.argparse._SubParsersAction))
+        self.assertEqual(set(sub.choices), {x.dest for x in sub._choices_actions if x.help})
+        for cmd, sp in sub.choices.items():
+            for act in sp._actions:
+                with self.subTest(cmd=cmd, arg=act.dest):
+                    if act.option_strings:
+                        self.assertTrue(act.help)
+                    if act.nargs != 0 and not act.choices and act.dest not in lab.FREE_TEXT:
+                        self.assertTrue(hasattr(lab.Completer, "%s_%s" % (cmd, act.dest))
+                                        or hasattr(lab.Completer, "any_" + act.dest))
+                    if act.choices:
+                        help_ = lab.PROVIDER_HELP if act.dest == "provider" else lab.ACTION_HELP[cmd]
+                        self.assertEqual(set(act.choices), set(help_))
+
+    def test_commands_and_options(self):
+        self.assertIn("ssh", self.tab(""))
+        self.assertIn("--nodes", self.tab("-"))
+        self.assertEqual(self.tab("nonsense "), [])
+        self.assertIn("--cores", self.tab("new "))
+        self.assertNotIn("--cores", self.tab("new x --cores 4 "))
+        self.assertIn("--tag", self.tab("ls --tag db "))
+        self.assertEqual(self.tab("new node"), [])
+        self.assertEqual(self.tab("--nodes pve1,"), ["pve1,pve2"])
+        self.assertEqual(self.tab("ls --node=p"), ["--node=pve1", "--node=pve2"])
+
+    def test_vms_that_fit(self):
+        self.assertEqual(self.tab("info "), ["api", "off", "tpl"])
+        self.assertEqual(self.tab("rm "), ["api", "off"])
+        self.assertEqual(self.tab("start "), ["off"])
+        self.assertEqual(self.tab("stop "), ["api"])
+        self.assertEqual(self.tab("info 1"), ["100", "101", "9000"])
+        self.assertEqual(self.tab("rm --node pve2 "), ["--force"])
+        self.assertEqual(self.tab("ssh "), ["api", "pve1", "pve2"])
+        self.assertEqual(self.tab("run api "), ["--", "pve1", "pve2"])
+        self.assertEqual(self.tab("run --all "), ["--"])
+        self.assertIn("claude", self.tab("ssh api -- "))
+        self.assertEqual(self.tab("ssh api -- git "), [])
+        self.assertEqual(self.tab("desktop "), ["setup", "api"])
+        self.assertEqual(self.tab("desktop setup "), ["api"])
+
+    def test_tags(self):
+        self.assertEqual(self.tab("ls --tag "), ["db", "web"])
+        self.assertEqual(self.tab("new x --tags db,"), ["db,web"])
+        self.assertEqual(self.tab("tag off "), ["+web", "-db"])
+        self.assertEqual(self.tab("tag off +"), ["+web"])
+        self.assertEqual(self.tab("tag api -")[:3], ["-db", "-web", "--node"])
+
+    def test_keys_and_secrets(self):
+        self.l.keys.save({"claude": ["main"], "codex": {"vm-1": None}, "secrets": {"A": {"u": "api"}, "B": {}}})
+        self.l.sr_accounts = lambda provider: ["default", "work"]
+        self.assertEqual(self.tab("keys rm codex "), ["vm-1"])
+        self.assertEqual(self.tab("keys add claude "), ["main", "work"])
+        self.assertEqual(self.tab("secrets rm "), ["A", "B"])
+        self.assertEqual(self.tab("secrets grant "), ["api", "off"])
+        self.assertEqual(self.tab("secrets grant api "), ["B"])
+        self.assertEqual(self.tab("secrets revoke api "), ["A"])
+        self.assertEqual(self.chain.argv, [])  # never opens the Keychain
+
+    def test_copy(self):
+        self.assertEqual(self.tab("cp "), ["api:"])
+        self.assertTrue(self.c.files)
+        self.assertEqual(self.tab("cp ./a"), [])
+        self.assertTrue(self.c.files)
+        self.l.runner.vm = lambda *a, **kw: (0, ".env\na b.txt\nsrc/\n", "")
+        self.assertEqual(self.tab("cp x api:work/"), ["api:work/a b.txt", "api:work/src/"])
+        self.assertIn("api:work/.env", self.tab("cp x api:work/."))
+        self.assertFalse(self.c.files)
+
+    def test_copy_remembers_where_the_vm_is(self):
+        self.l.cache = os.path.join(self.dir, "vms.json")
+        self.tab("cp x api:")
+        with mock.patch.object(self.l, "locate", return_value=("192.168.8.51", "NEW")) as locate:
+            self.tab("cp x api:")
+            locate.assert_not_called()
+            self.assertEqual(self.l.runner.vm_calls[-1][:2], ("192.168.8.50", "ssh-ed25519 HOSTKEY"))
+            answers = [(255, "", "host key mismatch"), (0, "new.txt\n", "")]
+            self.l.runner.vm = lambda *a, **kw: answers.pop(0)
+            self.assertEqual(self.tab("cp x api:"), ["api:new.txt"])
+            locate.assert_called_once()
+
+    def test_errors_stay_quiet(self):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(lab, "load_config", side_effect=lab.LabError("bad")), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.assertEqual(lab.main(["__complete", "fish", "info", ""]), 1)
+        self.assertEqual(out.getvalue() + err.getvalue(), "")
+
+    def test_saved_list(self):
+        self.l.cache = os.path.join(self.dir, "cache", "vms.json")
+        self.tab("info ")
+        asked = len(self.l.runner.calls)
+        self.l._inv = None
+        with mock.patch.object(lab.subprocess, "Popen") as popen:
+            self.assertEqual(self.tab("info "), ["api", "off", "tpl"])
+            popen.assert_not_called()
+            os.utime(self.l.cache, (1, 1))
+            self.tab("info ")
+            self.tab("info ")
+            popen.assert_called_once()  # in the background
+        self.assertEqual(len(self.l.runner.calls), asked)
+        self.l.cfg["nodes"] = ["pve1"]
+        self.tab("info ")
+        self.assertGreater(len(self.l.runner.calls), asked)
+
+    def test_scripts(self):
+        for shell in ("bash", "zsh"):
+            if shutil.which(shell):
+                self.assertEqual(lab.subprocess.run([shell, "-n"], input=lab.COMPLETION_SCRIPTS[shell],
+                                                    text=True).returncode, 0)
+        with mock.patch.dict(os.environ, XDG_DATA_HOME=self.dir):
+            self.call(self.l, "completion", "fish", "--install")
+        with open(os.path.join(self.dir, "fish/vendor_completions.d/lab.fish")) as f:
+            self.assertEqual(f.read(), lab.COMPLETION_SCRIPTS["fish"])
 
 
 class ResizeTest(Base):
