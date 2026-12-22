@@ -33,13 +33,14 @@ import os
 import re
 import secrets
 import shlex
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 
-VERSION = "0.2.1"
+VERSION = "0.2.2"
 
 DEFAULTS = {
     "nodes": ["pve1", "pve2", "pve3"],
@@ -830,6 +831,8 @@ case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) export PATH="$HOME/.local/bin:$P
 unalias claude codex 2>/dev/null || true
 claude() { sr claude "$@"; }
 codex() { sr codex "$@"; }
+# With "lab desktop", programs started over SSH open there.
+if [ -z "${DISPLAY:-}" ] && [ -S /tmp/.X11-unix/X1 ]; then export DISPLAY=:1; fi
 '''
 
 # These run on the VM as vm_user and are safe to run again.
@@ -900,6 +903,85 @@ part=$(cat "/sys/class/block/${root##*/}/partition")
 disk=/dev/$(lsblk -no PKNAME "$root")
 out=$(sudo growpart "$disk" "$part" 2>&1) || case $out in *NOCHANGE*) ;; *) echo "$out" >&2; exit 1;; esac
 sudo resize2fs "$root"
+'''
+
+# --------------------------------------------------------------------------
+# Desktop
+# --------------------------------------------------------------------------
+
+DESKTOP_SESSION = r'''#!/bin/sh
+# Written by "lab desktop setup". VNC listens on a private socket, not a port.
+set -eu
+umask 077
+auth=$HOME/.Xauthority
+xauth -q -f "$auth" add :1 . "$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+sock=$XDG_RUNTIME_DIR/lab-vnc.sock
+rm -f "$sock"
+export XAUTHORITY="$auth"
+exec xinit /bin/sh -c 'vncconfig -nowin & exec startxfce4' -- /usr/bin/Xtigervnc :1 \
+  -auth "$auth" -nolisten tcp -rfbport -1 -rfbunixpath "$sock" -rfbunixmode 0600 \
+  -SecurityTypes VncAuth -PasswordFile "$HOME/.config/lab/vnc-passwd" \
+  -AlwaysShared -geometry 1920x1080 -depth 24 -desktop "$(hostname)"
+'''
+
+DESKTOP_UNIT = '''[Unit]
+Description=lab desktop (XFCE over VNC)
+
+[Service]
+ExecStart=%h/.local/bin/lab-desktop-session
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target
+'''
+
+# apt must not read stdin: that is where bash gets this script from.
+DESKTOP_SETUP = r'''
+set -eu
+export DEBIAN_FRONTEND=noninteractive
+apt() { sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get -qq -o DPkg::Lock::Timeout=300 "$@" </dev/null >/dev/null; }
+apt update
+apt install --no-install-recommends xfce4 xfce4-terminal dbus-x11 dbus-user-session xinit xauth \
+  x11-xserver-utils tigervnc-standalone-server tigervnc-common tigervnc-tools adwaita-icon-theme \
+  fonts-dejavu fonts-liberation fonts-noto-color-emoji xdg-utils
+# Ubuntu's own browser packages are snaps. Chrome's package adds its apt source.
+if ! command -v google-chrome >/dev/null; then
+  t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
+  chmod 755 "$t"
+  curl -fsSL https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb -o "$t/chrome.deb"
+  apt install "$t/chrome.deb"
+fi
+mkdir -p ~/.local/bin ~/.config/lab ~/.config/systemd/user
+printf '%s' "$SESSION" > ~/.local/bin/lab-desktop-session
+chmod 755 ~/.local/bin/lab-desktop-session
+printf '%s' "$UNIT" > ~/.config/systemd/user/lab-desktop.service
+[ ! -e ~/.config/lab/shell.sh ] || printf '%s' "$SHELL_SETUP" > ~/.config/lab/shell.sh
+# Nobody knows this password; "lab desktop" sets a new one each time.
+[ -s ~/.config/lab/vnc-passwd ] || (umask 077; head -c 6 /dev/urandom | base64 | tigervncpasswd -f > ~/.config/lab/vnc-passwd)
+sudo loginctl enable-linger "$(id -un)"  # start at boot, without a login
+export XDG_RUNTIME_DIR=/run/user/$(id -u)
+for i in $(seq 50); do [ -S "$XDG_RUNTIME_DIR/bus" ] && break; sleep 0.2; done
+systemctl --user daemon-reload
+systemctl --user enable -q lab-desktop
+systemctl --user is-active -q lab-desktop || systemctl --user restart lab-desktop
+for i in $(seq 75); do [ -S "$XDG_RUNTIME_DIR/lab-vnc.sock" ] && exit 0; sleep 0.2; done
+journalctl --user -u lab-desktop -n 20 --no-pager >&2
+exit 1
+'''
+
+# The new password arrives on stdin; prints the socket's path.
+DESKTOP_OPEN = r'''
+set -eu
+export XDG_RUNTIME_DIR=/run/user/$(id -u)
+[ -e ~/.config/systemd/user/lab-desktop.service ] || { echo missing; exit 0; }
+umask 077
+tigervncpasswd -f > ~/.config/lab/.vnc-passwd.new
+mv ~/.config/lab/.vnc-passwd.new ~/.config/lab/vnc-passwd
+systemctl --user start lab-desktop
+for i in $(seq 75); do [ -S "$XDG_RUNTIME_DIR/lab-vnc.sock" ] && break; sleep 0.2; done
+[ -S "$XDG_RUNTIME_DIR/lab-vnc.sock" ]
+echo "$XDG_RUNTIME_DIR/lab-vnc.sock"
 '''
 
 SECRETS_DIR = "/run/lab-secrets"  # in memory, so gone after a reboot
@@ -1189,6 +1271,8 @@ class Lab:
         return i
 
     def cmd_new(self, a):
+        if a.desktop and (a.no_start or a.no_provision):
+            raise LabError("--desktop cannot be used with --no-start or --no-provision")
         if not NAME_RE.match(a.name):
             raise LabError("invalid VM name '%s' (letters, digits, . _ - ; must start alphanumeric)" % a.name)
         vms, status = self.inventory()
@@ -1264,11 +1348,14 @@ class Lab:
             print("%s is up at %s" % (a.name, ips[0]))
             print("ssh %s@%s" % (self.cfg.get("vm_user") or "calvin", ips[0]))
             if not a.no_provision:
-                return self.provision({"name": a.name, "node": node, "vmid": vmid, "status": "running",
-                                       "tags": ";".join(new_tags)}, a.sr_from)
+                v = {"name": a.name, "node": node, "vmid": vmid, "status": "running", "tags": ";".join(new_tags)}
+                rc = self.provision(v, a.sr_from)
+                return (self.setup_desktop(v) or rc) if a.desktop else rc
         else:
             print("%s started, but no IP reported by the guest agent after %ss." % (a.name, a.wait))
             print("try: lab ssh %s" % a.name)
+            if a.desktop:
+                print("the desktop is not installed; run: lab desktop setup %s" % a.name)
         return 0
 
     # ---- resize ----
@@ -1702,6 +1789,65 @@ class Lab:
         print("%s is ready: lab ssh %s" % (name, name))
         return 0
 
+    # ---- desktop ----
+    def cmd_desktop(self, a):
+        words = a.args
+        if len(words) == 2 and words[0] == "setup":
+            return self.setup_desktop(self.find(words[1], a.node))
+        if len(words) != 1 or words[0] == "setup":
+            raise LabError("usage: lab desktop <vm>, or lab desktop setup <vm>")
+        return self.open_desktop(self.find(words[0], a.node))
+
+    def setup_desktop(self, v):
+        run = self.connect(v)
+        eprint("%s: installing the desktop (about a minute)" % v["name"])
+        run("desktop setup", "bash -s", script_with(DESKTOP_SETUP, SESSION=DESKTOP_SESSION, UNIT=DESKTOP_UNIT,
+                                                    SHELL_SETUP=SHELL_SETUP), stream=True, timeout=1800)
+        print("desktop is ready: lab desktop %s" % v["name"])
+        return 0
+
+    def open_desktop(self, v):
+        ip, key = self.locate(v, need_key=True)
+        password = secrets.token_hex(4)  # VNC uses 8 characters at most
+        rc, out, err = self.runner.vm(ip, key, "bash -c " + shlex.quote(DESKTOP_OPEN), (password + "\n").encode())
+        if rc != 0:
+            raise LabError("could not start the desktop on %s: %s" % (v["name"], (err or out).strip()[-2000:]))
+        path = out.strip()
+        if path == "missing":
+            raise LabError("%s has no desktop; run: lab desktop setup %s" % (v["name"], v["name"]))
+        if not re.match(r"^/run/user/\d+/lab-vnc\.sock$", path):
+            raise LabError("unexpected answer from %s" % v["name"])
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        tunnel = subprocess.Popen(
+            ["ssh", "-N", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ExitOnForwardFailure=yes",
+             "-o", "ServerAliveInterval=15", "-o", "ControlPath=none"] + self.pinned(key)
+            + ["-L", "127.0.0.1:%d:%s" % (port, path), "%s@%s" % (self.vm_user(), ip)], stdin=subprocess.DEVNULL)
+        try:
+            for _ in range(100):
+                if tunnel.poll() is not None:
+                    raise LabError("the SSH tunnel to %s failed" % v["name"])
+                with socket.socket() as s:
+                    if s.connect_ex(("127.0.0.1", port)) == 0:
+                        break
+                time.sleep(0.1)
+            else:
+                raise LabError("the SSH tunnel to %s did not open" % v["name"])
+            url = "vnc://:%s@127.0.0.1:%d" % (password, port)
+            if sys.platform != "darwin" or subprocess.run(["open", url]).returncode != 0:
+                print("open this in a VNC viewer: " + url)
+            print("%s's desktop is open. Press Ctrl-C here to disconnect; programs on it keep running." % v["name"],
+                  flush=True)
+            if tunnel.wait() != 0:
+                raise LabError("the connection to %s was lost" % v["name"])
+        except KeyboardInterrupt:
+            print()
+        finally:
+            tunnel.terminate()
+            tunnel.wait()
+        return 0
+
     def cmd_provision(self, a):
         return self.provision(self.find(a.target, a.node), a.sr_from)
 
@@ -2130,6 +2276,8 @@ def build_parser():
     sr_from = dict(metavar="DIR", help="build sr from this checkout instead of using the latest release")
     s.add_argument("--sr-from", **sr_from)
 
+    s.add_argument("--desktop", action="store_true", help="also install a desktop for \"lab desktop\"")
+
     s = sub.add_parser("resize", help="change a VM's cores, RAM or disk size")
     s.add_argument("target")
     target_opts(s)
@@ -2173,6 +2321,10 @@ def build_parser():
     target_opts(s)
     s.add_argument("--user", help="VM login user (default vm_user, calvin)")
     s.add_argument("cmd", nargs="*", help="remote command (put it after --)")
+
+    s = sub.add_parser("desktop", help="open a VM's desktop: lab desktop <vm>; install one: lab desktop setup <vm>")
+    s.add_argument("args", nargs="+", metavar="[setup] vm")
+    target_opts(s)
 
     s = sub.add_parser("run", help="run a command on VMs or nodes: lab run <name>... -- cmd")
     s.add_argument("targets", nargs="*", metavar="name")

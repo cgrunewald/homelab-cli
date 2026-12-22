@@ -305,6 +305,54 @@ class SSHTest(Base):
                 self.assertEqual(p.stdout, "sr:claude -p a b\nsr:codex x\n")
 
 
+class DesktopTest(Base):
+    def open(self, answer, *argv):
+        l = self.make([vm(100, "a")])
+        real = l.runner.vm
+        l.runner.vm = lambda *a, **kw: (0, answer, "") if real(*a, **kw)[0] == 0 else None
+        tunnel = mock.Mock(**{"poll.return_value": None, "wait.side_effect": [KeyboardInterrupt, 0]})
+        with mock.patch.object(lab.subprocess, "Popen", return_value=tunnel) as popen, \
+                mock.patch.object(lab.subprocess, "run", return_value=mock.Mock(returncode=0)) as run, \
+                mock.patch.object(lab.socket, "socket") as sock, mock.patch.object(lab.sys, "platform", "darwin"):
+            s = sock.return_value.__enter__.return_value
+            s.getsockname.return_value, s.connect_ex.return_value = ("127.0.0.1", 5999), 0
+            self.assertEqual(self.call(l, "desktop", *argv), 0)
+        return l, popen.call_args[0][0], run.call_args[0][0], tunnel
+
+    def test_open(self):
+        l, ssh, viewer, tunnel = self.open("/run/user/1000/lab-vnc.sock\n", "a")
+        self.assertIn("127.0.0.1:5999:/run/user/1000/lab-vnc.sock", ssh)
+        self.assertIn("StrictHostKeyChecking=yes", ssh)
+        _, _, command, password = l.runner.vm_calls[0]
+        self.assertEqual(viewer, ["open", "vnc://:%s@127.0.0.1:5999" % password.strip()])
+        self.assertNotIn(password.strip(), command + str(ssh))
+        tunnel.terminate.assert_called_once()
+
+    def test_bad_answers(self):
+        for answer, message in (("missing", "lab desktop setup a"), ("/etc/x -oFoo", "unexpected")):
+            with self.assertRaisesRegex(lab.LabError, message):
+                self.open(answer, "a")
+
+    def test_setup(self):
+        l = self.make([vm(100, "a")])
+        self.assertEqual(self.call(l, "desktop", "setup", "a"), 0)
+        self.assertIn("xfce4", l.runner.vm_calls[-1][3])
+        for bad in (["setup"], ["a", "b"], ["setup", "a", "b"]):
+            with self.assertRaisesRegex(lab.LabError, "usage"):
+                self.call(l, "desktop", *bad)
+
+    def test_new_needs_a_running_provisioned_vm(self):
+        for opt in ("--no-start", "--no-provision"):
+            l = self.make([vm(9000, "t", template=1)])
+            with self.assertRaises(lab.LabError):
+                self.call(l, "new", "b", "--desktop", opt)
+            self.assertEqual(l.runner.calls, [])
+
+    def test_scripts_parse(self):
+        for s in (lab.DESKTOP_SETUP, lab.DESKTOP_OPEN, lab.DESKTOP_SESSION):
+            self.assertEqual(lab.subprocess.run(["bash", "-n"], input=s, text=True).returncode, 0)
+
+
 class ResizeTest(Base):
     def qm(self, l):
         return [c for _, c in l.runner.calls if c[0] == "qm" and c[1] in ("set", "disk", "reboot")]

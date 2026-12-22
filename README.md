@@ -22,13 +22,14 @@ Host pve1 pve2 pve3
 - `lab ls [--tag T] [--node N] [--all] [--ips] [--json]`
 - `lab info <target> [--json]`
 - `lab image build [--node pve1] [--storage tank] [--disk 60G]` / `lab image ls`
-- `lab new <name> [--node pve1] [--template 9000] [--cores 4] [--ram 8G] [--disk 60G] [--tags a,b] [--note "..."] [--no-provision]`
+- `lab new <name> [--node pve1] [--template 9000] [--cores 4] [--ram 8G] [--disk 60G] [--tags a,b] [--note "..."] [--no-provision] [--desktop]`
 - `lab resize <target> [--cores 8] [--ram 16G] [--disk 120G] [--reboot]`: disks can only grow; cores and RAM need a reboot
 - `lab provision <target>`: install tools and keys; safe to run again
 - `lab upgrade <target> | --all`: update `sr` and every agent CLI
 - `lab keys [setup | ls | add github | add claude|codex <name> | rm ...]`
 - `lab secrets [ls | set <NAME> | rm <NAME> | grant <target> <NAME>... | revoke <target> <NAME>... | push <target>]`
 - `lab ssh <target> [--user calvin] [-- cmd...]`
+- `lab desktop <target>` / `lab desktop setup <target>`: open a VM's desktop on the Mac, or install one
 - `lab run <name>... | --all | --tag T -- cmd...`: run a command on VMs or nodes; several run at once
 - `lab cp <src> <dst>`: a VM side is `name:path`. VM to VM goes directly, with a key that works once for one directory
 - `lab tag <target> [+a | -b | a,b]`
@@ -68,6 +69,21 @@ added again.
 On a VM, `claude` and `codex` run through `sr`, in a shell or as
 `lab ssh api-1 -- claude`. Use `command claude` to bypass `sr`. `lab ssh`
 checks each VM's host key through Proxmox, so reused IPs cause no warnings.
+
+### Desktop
+
+```bash
+lab new dev-1 --desktop    # or, on an existing VM: lab desktop setup dev-1
+lab desktop dev-1          # opens Screen Sharing; Ctrl-C disconnects
+```
+
+This installs XFCE, Chrome and TigerVNC. The desktop starts with the VM and
+keeps running when you disconnect. Programs started over SSH open on it, so you
+can watch an agent use a browser.
+
+VNC has no network port, not even inside the VM: it listens on a socket file
+only your user can open, reached through SSH. Each `lab desktop` sets a new
+random password.
 
 ### Other secrets
 
