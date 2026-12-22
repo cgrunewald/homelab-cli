@@ -67,11 +67,9 @@ class FakeRunner:
             return 1, "", "boom"
         if command.startswith("cat ~/.ssh/id_ed25519.pub"):
             return 0, "ssh-ed25519 VMKEY host\n", ""
-        if command.startswith("test -s ~/.codex/auth.json"):
-            return 0, "yes\n" if self.auth else "", ""
         if ".auth.new" in command:
             self.auth = data.decode()
-        if command == "cat ~/.codex/auth.json":
+        if command.startswith("cat ~/.codex/auth.json"):
             return 0, self.auth, ""
         return 0, "", ""
 
@@ -384,7 +382,7 @@ class CompletionTest(Base):
                         self.assertTrue(hasattr(lab.Completer, "%s_%s" % (cmd, act.dest))
                                         or hasattr(lab.Completer, "any_" + act.dest))
                     if act.choices:
-                        help_ = {"provider": lab.PROVIDER_HELP, "type": lab.TYPE_HELP}.get(
+                        help_ = {"provider": lab.PROVIDER_HELP, "type": lab.TYPE_HELP, "codex": lab.CODEX_HELP}.get(
                             act.dest) or lab.ACTION_HELP[cmd]
                         self.assertEqual(set(act.choices), set(help_))
 
@@ -687,7 +685,7 @@ class MachineTest(Base):
     def test_keeps_its_own_gh_and_codex(self):
         self.l.keys.add_github("me", GH_TOKEN)
         self.l.keys.add_codex("vm-1", AUTH)
-        self.replies.update({"missing=": "missing=\ngh_login=yes\n", "test -s ~/.codex/auth.json": "yes\n"})
+        self.replies.update({"missing=": "missing=\ngh_login=yes\n", "cat ~/.codex/auth.json": AUTH2})
         self.add()
         self.call(self.l, "provision", "box")
         self.assertEqual(self.l.machines.get("box")["added"], [])
@@ -1125,6 +1123,106 @@ class ProvisionTest(Base):
         l.runner.fail = ".auth.new"
         self.assertEqual(self.call(l, "provision", "a"), 1)
         self.assertIsNone(l.keys.load()["codex"]["one"])
+
+    def shared(self, *logins, **cfg):
+        """VMs a, b and c, each with its own auth.json."""
+        l = self.make([vm(100, "a"), vm(101, "b"), vm(102, "c")])
+        l.cfg.update(cfg)
+        self.auth = {}
+        for name, text in logins:
+            l.keys.add_codex(name, text)
+
+        def connect(v):
+            def run(what, command, data=b"", **kw):
+                if v["name"] in self.down:
+                    raise lab.LabError("down")
+                if ".auth.new" in command:
+                    self.auth[v["name"]] = data
+                return self.auth.get(v["name"], "")
+            return run
+        self.down = set()
+        l.connect = connect
+
+        def give(name, want=None):
+            v = l.find(name)
+            with contextlib.redirect_stderr(io.StringIO()):
+                l.give_codex(v, connect(v), want)
+        return l, give
+
+    @staticmethod
+    def login(when, account="me"):
+        return json.dumps({"tokens": {"refresh_token": when, "account_id": account}, "last_refresh": when})
+
+    def test_vms_share_the_newest_codex_login(self):
+        old, new = self.login("2026-01-01"), self.login("2026-01-09")
+        l, give = self.shared(("one", old), ("two", old))
+        give("a")
+        self.auth["a"] = new  # renewed there
+        give("b")
+        self.assertEqual((self.auth["b"], l.keys.load()["codex"]), (new, {"one": ["pve1/100", "pve1/101"], "two": None}))
+        self.auth["b"] = newest = self.login("2026-01-17")
+        give("a")  # provision repairs the one left behind
+        self.assertEqual((self.auth["a"], l.keys.codex_text("one")), (newest, newest))
+        self.down = {"b"}
+        give("a")  # another VM being off does not matter
+        l.keys.return_codex("one", None, "pve1/101")
+        self.assertEqual(l.keys.load()["codex"]["one"], "pve1/100")
+        l.keys.return_codex("one", old, "pve1/100")
+        self.assertIsNone(l.keys.load()["codex"]["one"])
+
+    def test_signing_in_again_reaches_every_vm(self):
+        l, give = self.shared(("one", self.login("2026-01-01")))
+        give("a"), give("b")
+        again = self.login("2026-02-01")
+        l.keys.add_codex("one", again)
+        self.assertEqual(l.keys.load()["codex"]["one"], ["pve1/100", "pve1/101"])
+        give("a"), give("b")
+        self.assertEqual(self.auth, {"a": again, "b": again})
+
+    def test_own_codex_login(self):
+        l, give = self.shared(("one", self.login("2026-01-01")))
+        give("a"), give("b")
+        with mock.patch("sys.stdin", io.StringIO()), self.assertRaisesRegex(lab.LabError, "keys add codex"):
+            give("b", "own")
+        self.assertEqual(l.keys.load()["codex"], {"one": ["pve1/100", "pve1/101"]})
+        l.keys.add_codex("two", self.login("2026-01-02"))
+        give("b", "own")
+        self.assertEqual(self.auth["b"], self.login("2026-01-02"))
+        give("c")  # does not get the one that is not shared
+        self.assertEqual(l.keys.load()["codex"], {"one": ["pve1/100", "pve1/102"], "two": {"own": "pve1/101"}})
+        give("b")
+        self.assertEqual(l.keys.codex_lease("pve1/101"), "two")
+        give("b", "shared")
+        self.assertEqual(l.keys.load()["codex"], {"one": ["pve1/100", "pve1/102", "pve1/101"], "two": None})
+
+    def test_own_without_another_login(self):
+        l, give = self.shared(("one", self.login("2026-01-01")))
+        give("a"), give("a", "own")  # it was the only user anyway
+        self.assertEqual(l.keys.load()["codex"], {"one": {"own": "pve1/100"}})
+        with self.assertRaises(lab.LabError):
+            give("b")
+        give("a", "shared"), give("b")
+        self.assertEqual(l.keys.load()["codex"], {"one": ["pve1/100", "pve1/101"]})
+
+    def test_sharing_can_be_turned_off(self):
+        l, give = self.shared(("one", self.login("2026-01-01")), share_codex=False)
+        give("a")
+        with self.assertRaises(lab.LabError):
+            give("b")
+        give("b", "shared")
+        self.assertEqual(l.keys.load()["codex"], {"one": ["pve1/100", "pve1/101"]})
+
+    def test_a_login_made_by_hand_is_kept(self):
+        l, give = self.shared(("one", self.login("2026-01-01")))
+        self.auth["a"] = mine = self.login("2025-01-01", "other")
+        give("a")
+        self.assertEqual((self.auth["a"], l.keys.load()["codex"]), (mine, {"one": None}))
+        with self.assertRaisesRegex(lab.LabError, "by hand"):
+            give("a", "shared")
+        give("b")
+        self.auth["b"] = mine
+        give("b")
+        self.assertEqual(self.auth["b"], mine)
 
     def test_rm_takes_keys_back(self):
         l = self.ready(tags="lab-managed")

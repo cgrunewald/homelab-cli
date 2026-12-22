@@ -13,7 +13,7 @@ Configuration (lowest to highest precedence):
    "default_template": 9000, "default_node": "pve1", "connect_timeout": 2,
    "ssh_pubkeys": ["~/.ssh/id_ed25519.pub"], "image_packages": ["git", ...],
    "reserve_ram": "10G", "ram_ratio": 1, "cpu_ratio": 4, "disk_warn": 80, "disk_max": 90,
-   "domain": "lan"}
+   "domain": "lan", "share_codex": true}
 
 "lab new" clones the newest image made by "lab image build" on the node, and
 falls back to default_template. Without --node it picks the node with the
@@ -49,7 +49,7 @@ import threading
 import time
 import uuid
 
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 
 DEFAULTS = {
     "nodes": ["pve1", "pve2", "pve3"],
@@ -69,6 +69,7 @@ DEFAULTS = {
     "cpu_ratio": 4.0,       # promised cores / CPU threads
     "disk_warn": 80,        # percent of the storage really in use
     "disk_max": 90,
+    "share_codex": True,    # VMs share a Codex login; false gives each its own
     "domain": "lan",        # what the router's DNS puts after each VM's name
 }
 
@@ -959,7 +960,8 @@ class Keys:
         check_codex_login(text)
         write_private(self.codex_path(name), text)
         d = self.load()
-        d["codex"][name] = None
+        if not codex_users(d["codex"].get(name)):  # else a new sign-in for the same users
+            d["codex"][name] = None
         self.save(d)
 
     def remove(self, provider, name):
@@ -970,8 +972,8 @@ class Keys:
             self.keychain_delete(KEYCHAIN_SERVICE, name)
             d["claude"].remove(name)
         else:
-            if d["codex"][name] not in (None, "stale"):
-                raise LabError("codex login '%s' is in use by %s" % (name, d["codex"][name]))
+            if codex_users(d["codex"][name]):
+                raise LabError("codex login '%s' is in use by %s" % (name, ", ".join(codex_users(d["codex"][name]))))
             if os.path.exists(self.codex_path(name)):
                 os.unlink(self.codex_path(name))
             del d["codex"][name]
@@ -1016,32 +1018,81 @@ class Keys:
     def granted(self, uuid):
         return sorted(n for n, vms in self.load()["secrets"].items() if uuid in vms)
 
+    # In the index a Codex login is None when free, "stale" when it needs a new
+    # sign-in, a user, a list of users who share it, or {"own": user}.
     def codex_lease(self, vm):
-        return next((n for n, user in self.load()["codex"].items() if user == vm), None)
+        return next((n for n, u in self.load()["codex"].items() if vm in codex_users(u)), None)
 
-    def lend_codex(self, vm):
-        """Return (name, login) of a free login now reserved for vm, or None."""
+    def codex_text(self, name):
+        with open(self.codex_path(name)) as f:
+            return f.read()
+
+    def lend_codex(self, vm, share=False, own=False):
+        """Return (name, login) of a login now lent to vm, or None. With share,
+        the one most VMs use already; own keeps it from being shared later."""
         d = self.load()
-        for name in sorted(d["codex"]):
-            if d["codex"][name] is None:
-                with open(self.codex_path(name)) as f:
-                    text = f.read()
-                d["codex"][name] = vm
-                self.save(d)
-                return name, text
-        return None
+        shared = [(-len(codex_users(u)), n) for n, u in d["codex"].items()
+                  if codex_users(u) and not isinstance(u, dict) and vm not in codex_users(u)]
+        free = [n for n, u in sorted(d["codex"].items()) if u is None]
+        name = min(shared)[1] if share and shared else free[0] if free else None
+        if name is None:
+            return None
+        users = codex_users(d["codex"][name]) + [vm]
+        d["codex"][name] = {"own": vm} if own else users if len(users) > 1 else vm
+        self.save(d)
+        return name, self.codex_text(name)
 
-    def return_codex(self, name, text):
+    def set_codex_own(self, name, own):
+        """Say whether other VMs may share a login that has one user."""
+        d = self.load()
+        user = codex_users(d["codex"][name])[0]
+        d["codex"][name] = {"own": user} if own else user
+        self.save(d)
+
+    def keep_codex(self, name, text):
+        """Save a login as it is now on a VM, unless the saved one is newer."""
+        if newest_login([self.codex_text(name), text]) == text:
+            write_private(self.codex_path(name), text)
+
+    def return_codex(self, name, text, vm=None):
         """Take a login back. Without its current text the saved copy may have
         been superseded, so it is set aside until signed in again."""
         d = self.load()
-        if text is None:
-            d["codex"][name] = "stale"
-        else:
+        others = [u for u in codex_users(d["codex"][name]) if vm and u != vm]
+        if text is not None:
             check_codex_login(text)
-            write_private(self.codex_path(name), text)
-            d["codex"][name] = None
+            if others:
+                self.keep_codex(name, text)
+            else:
+                write_private(self.codex_path(name), text)
+        d["codex"][name] = (others if len(others) > 1 else others[0]) if others else "stale" if text is None else None
         self.save(d)
+
+
+def codex_users(entry):
+    if isinstance(entry, dict):
+        return [entry["own"]]
+    return list(entry) if isinstance(entry, list) else [] if entry in (None, "stale") else [entry]
+
+
+def codex_account(text):
+    try:
+        return (json.loads(text).get("tokens") or {}).get("account_id")
+    except (ValueError, AttributeError):
+        return None
+
+
+def newest_login(texts):
+    """The copy of a Codex login that was renewed last. Renewing makes other
+    copies stale. Copies of another account do not count."""
+    def renewed(text):
+        return json.loads(text).get("last_refresh") or ""
+    best = texts[0]
+    for t in texts[1:]:
+        with contextlib.suppress(ValueError, AttributeError):
+            if codex_account(t) == codex_account(best) and renewed(t) >= renewed(best):
+                best = t
+    return best
 
 
 def check_codex_login(text):
@@ -1997,8 +2048,9 @@ class Lab:
             if m["added"] or leased or self.keys.granted(m["id"]):
                 left.append("the logins and secrets lab put there, because it is offline")
             if leased:
-                self.keys.return_codex(leased, None)
-                eprint("lab: warning: to reuse codex login '%s' run: lab keys add codex %s" % (leased, leased))
+                self.keys.return_codex(leased, None, ident(m))
+                if not codex_users(self.keys.load()["codex"][leased]):
+                    eprint("lab: warning: to reuse codex login '%s' run: lab keys add codex %s" % (leased, leased))
         self.drop_github_key(m)
         self.keys.revoke(m["id"])
         self.machines.remove(m)
@@ -2418,7 +2470,7 @@ class Lab:
             print("ssh %s@%s" % (self.cfg.get("vm_user") or "calvin", ips[0]))
             if not a.no_provision:
                 v = {"name": a.name, "node": node, "vmid": vmid, "status": "running", "tags": ";".join(new_tags)}
-                rc = self.provision(v, a.sr_from)
+                rc = self.provision(v, a.sr_from, a.codex)
                 return (self.setup_desktop(v) or rc) if a.desktop else rc
         else:
             print("%s started, but no IP reported by the guest agent after %ss." % (a.name, a.wait))
@@ -2546,7 +2598,8 @@ class Lab:
             d = self.keys.load()
             rows = [["github", d["github"], "every VM"]] if d["github"] else []
             rows += [["claude", n, "every VM"] for n in d["claude"]]
-            rows += [["codex", n, {None: "free", "stale": "needs: lab keys add codex " + n}.get(u, u)]
+            rows += [["codex", n, {None: "free", "stale": "needs: lab keys add codex " + n}.get(
+                None if u is None else str(u), ", ".join(codex_users(u)) + (" (own)" if isinstance(u, dict) else ""))]
                      for n, u in sorted(d["codex"].items())]
             print(render_table(["PROVIDER", "NAME", "USED BY"], rows) if rows else
                   "no keys yet; run: lab keys setup")
@@ -2599,9 +2652,13 @@ class Lab:
             elif ask("Set up Claude account '%s' for VMs%s?" % (
                     name, " (as 'main')" if key != name else "")):
                 self.add_claude(key)
-        if None in have["codex"].values():
+        logins = have["codex"].values()
+        if self.cfg["share_codex"] and any(u != "stale" and not isinstance(u, dict) for u in logins):
+            print("codex: already set up")
+        elif None in logins:
             print("codex: a login is free for the next VM")
-        elif self.sr_accounts("codex") and ask("Add a Codex login for one more VM?"):
+        elif self.sr_accounts("codex") and ask("Add a Codex login for %s?" % (
+                "VMs" if self.cfg["share_codex"] else "one more VM")):
             self.add_codex()
         return 0
 
@@ -2645,8 +2702,6 @@ class Lab:
             # Renew a stale login before adding another.
             name = next((n for n in sorted(have) if have[n] == "stale"), None) or next(
                 n for n in ("vm-%d" % i for i in range(1, 10000)) if n not in have)
-        if have.get(name) not in (None, "stale"):
-            raise LabError("codex login '%s' is in use by a VM; pick another name" % name)
         with tempfile.TemporaryDirectory(prefix="lab-codex-") as d:
             env = dict(os.environ, CODEX_HOME=d)
             env.pop("OPENAI_API_KEY", None)
@@ -2658,6 +2713,9 @@ class Lab:
             with open(path) as f:
                 self.keys.add_codex(name, f.read())
         print("saved codex/%s" % name)
+        if codex_users(have.get(name)):
+            print("to send it to the VMs that use it, run lab provision on: %s" % ", ".join(codex_users(have[name])))
+        return name
 
     # ---- secrets ----
     def uuid(self, v):
@@ -2824,25 +2882,69 @@ class Lab:
         hosts = "\n".join("github.com " + k for k in json.loads(self.gh(["api", "meta"]))["ssh_keys"])
         return dict(GITHUB_HOSTS=hosts, GIT_NAME=git("user.name"), GIT_EMAIL=git("user.email"))
 
-    def give_codex(self, v, run):
-        leased = self.keys.codex_lease(ident(v))
-        if leased:
-            # The copy there is newer than ours. Never overwrite it.
-            if run("Codex login", "test -s ~/.codex/auth.json && echo yes || true").strip():
+    def give_codex(self, v, run, want=None):
+        """want: "own" or "shared" to change what it has, None to keep that."""
+        me = ident(v)
+        name = self.keys.codex_lease(me)
+        entry = self.keys.load()["codex"].get(name)
+        here = run("Codex login", "cat ~/.codex/auth.json 2>/dev/null || true").strip()
+        if here and not name:
+            if want:
+                raise LabError("%s was signed in to Codex by hand; to use a login from lab, run "
+                               "codex logout there first" % v["name"])
+            return
+        if name and (not want or (want == "own") == isinstance(entry, dict)):
+            if here and not want and codex_account(here) != codex_account(self.keys.codex_text(name)):
+                eprint("%s: keeping its Codex login, which is for another account" % v["name"])
                 return
-            raise LabError("codex login '%s' is missing from %s; run: lab keys add codex <new-name>" % (
-                leased, v["name"]))
-        if run("Codex login", "test -s ~/.codex/auth.json && echo yes || true").strip():
-            return  # signed in by hand
-        got = self.keys.lend_codex(ident(v))
+            text = self.newest_codex(name, [u for u in codex_users(entry) if u != me], here)
+            if text.strip() != here:
+                self.put_codex(run, text)
+            return
+        share = want == "shared" or not want and self.cfg["share_codex"]
+        got = None
+        if not (name and want == "own" and codex_users(entry) == [me]):
+            got = self.keys.lend_codex(me, share, want == "own")
+        if name and not got and codex_users(entry) == [me]:  # it already is the only user, or nobody shares one
+            self.keys.set_codex_own(name, want == "own")
+            return self.give_codex(v, run)
+        if not got and want == "own":
+            if not sys.stdin.isatty():
+                raise LabError("no free Codex login; run: lab keys add codex")
+            eprint("sign in to Codex for %s:" % v["name"])
+            self.add_codex()
+            got = self.keys.lend_codex(me, own=True)
         if not got:
-            raise LabError("no free Codex login; run: lab keys setup")
+            raise LabError("no Codex login to %s; run: lab keys add codex" % ("share" if share else "lend"))
+        new, text = got
         try:
-            run("Codex login", "umask 077 && mkdir -p ~/.codex && cat > ~/.codex/.auth.new"
-                               " && mv ~/.codex/.auth.new ~/.codex/auth.json", got[1])
+            others = [u for u in codex_users(self.keys.load()["codex"][new]) if u != me]
+            text = self.newest_codex(new, others)
+            self.put_codex(run, text)
         except LabError:
-            self.keys.return_codex(got[0], got[1])
+            self.keys.return_codex(new, text, me)
             raise
+        if name:
+            self.keys.return_codex(name, here or None, me)
+
+    def put_codex(self, run, text):
+        run("Codex login", "umask 077 && mkdir -p ~/.codex && cat > ~/.codex/.auth.new"
+                           " && mv ~/.codex/.auth.new ~/.codex/auth.json", text)
+
+    def newest_codex(self, name, users, here=""):
+        """The newest copy of a shared login among its users and this Mac."""
+        texts = [self.keys.codex_text(name)] + [here] * bool(here)
+        for u in users:
+            v = next((x for x in self.all_vms() + self.machines.all() if ident(x) == u), None)
+            try:
+                if not v:
+                    raise LabError("it no longer exists")
+                texts.append(self.connect(v)("reading the Codex login", "cat ~/.codex/auth.json"))
+            except LabError as e:
+                eprint("lab: warning: could not check for a newer Codex login on %s: %s" % (v["name"] if v else u, e))
+        best = newest_login(texts)
+        self.keys.keep_codex(name, best)
+        return best
 
     def dns_name(self, v):
         return "%s.%s" % (v["name"].split(".")[0].lower(), self.cfg["domain"])
@@ -2865,7 +2967,7 @@ class Lab:
         print("%s is ready: lab ssh %s" % (name, name))
         return 0
 
-    def provision_machine(self, m, sr_from=None):
+    def provision_machine(self, m, sr_from=None, codex=None):
         """Like provision, but keeps what is already there and needs no sudo."""
         run, name, todo = self.connect(m), m["name"], []
         step = self.stepper(name, todo)
@@ -2916,16 +3018,16 @@ class Lab:
         step("adding the GitHub key", lambda: self.github_key(m, run))
         step("signing in gh", gh_login)
         step("adding Claude logins", claude)
-        step("adding a Codex login", lambda: self.give_codex(m, run))
+        step("adding a Codex login", lambda: self.give_codex(m, run, codex))
         if self.keys.granted(m["id"]):
             step("sending secrets", lambda: self.push_secrets(m, run=run))
         step("teaching the agents about this machine", lambda: self.give_skill(m, run))
         step("checking sr accounts", lambda: run("sr", "bash -s", SR_TIDY))
         return self.finish_provision(name, todo)
 
-    def provision(self, v, sr_from=None):
+    def provision(self, v, sr_from=None, codex=None):
         if is_machine(v):
-            return self.provision_machine(v, sr_from)
+            return self.provision_machine(v, sr_from, codex)
         run = self.connect(v)
         name, todo = v["name"], []
         step = self.stepper(name, todo)
@@ -2947,7 +3049,7 @@ class Lab:
         step("adding the GitHub key", lambda: self.github_key(v, run))
         step("signing in gh", lambda: run("gh login", GH_LOGIN, self.keys.github_token()))
         step("adding Claude logins", claude)
-        step("adding a Codex login", lambda: self.give_codex(v, run))
+        step("adding a Codex login", lambda: self.give_codex(v, run, codex))
         if self.keys.granted(self.uuid(v)):
             step("sending secrets", lambda: self.push_secrets(v, run=run))
         host = self.dns_name(v)
@@ -3024,7 +3126,7 @@ class Lab:
                 and tag in vm_tags(v)] + [m for m in self.machines.all() if tag in vm_tags(m)]
 
     def cmd_provision(self, a):
-        return self.provision(self.find_any(a.target, a.node), a.sr_from)
+        return self.provision(self.find_any(a.target, a.node), a.sr_from, a.codex)
 
     def cmd_upgrade(self, a):
         if bool(a.target) == a.all:
@@ -3060,10 +3162,11 @@ class Lab:
             text = self.connect(v)("reading the Codex login", "cat ~/.codex/auth.json")
             check_codex_login(text)
         except LabError as e:
-            eprint("lab: warning: could not take back codex login '%s' (%s); to reuse it run: "
-                   "lab keys add codex %s" % (name, e, name))
             text = None
-        self.keys.return_codex(name, text)
+            if len(codex_users(self.keys.load()["codex"][name])) < 2:
+                eprint("lab: warning: could not take back codex login '%s' (%s); to reuse it run: "
+                       "lab keys add codex %s" % (name, e, name))
+        self.keys.return_codex(name, text, ident(v))
 
     def drop_github_key(self, v):
         if MANAGED_TAG not in vm_tags(v):
@@ -3757,6 +3860,9 @@ def build_parser():
     s.add_argument("--wait", type=int, default=45, help="seconds to wait for guest IP (default 45)")
 
     s.add_argument("--no-provision", action="store_true", help="do not install tools and keys")
+    codex = dict(choices=["shared", "own"], help="use the Codex login other VMs share, or one only for this VM, "
+                                                 "signing in now if none is free (default: shared, or what it has)")
+    s.add_argument("--codex", **codex)
     sr_from = dict(metavar="DIR", help="build sr from this checkout instead of using the latest release")
     s.add_argument("--sr-from", **sr_from)
 
@@ -3781,6 +3887,7 @@ def build_parser():
     s = sub.add_parser("provision", help="install tools and keys on a VM or machine; safe to run again")
     s.add_argument("target")
     target_opts(s)
+    s.add_argument("--codex", **codex)
     s.add_argument("--sr-from", **sr_from)
 
     s = sub.add_parser("upgrade", help="update sr and every agent CLI on a VM or machine")
@@ -3995,6 +4102,7 @@ PROVIDER_HELP = {"github": "GitHub login for git and gh", "claude": "Claude subs
                  "codex": "Codex login, lent to one VM at a time"}
 REMOTE_COMMANDS = [("claude", "Claude Code, through sr"), ("codex", "Codex, through sr"), ("sr", "agent accounts"),
                    ("gh", "GitHub CLI"), ("git", ""), ("docker", ""), ("tmux", ""), ("lab-run", "use granted secrets")]
+CODEX_HELP = {"shared": "the login other VMs use", "own": "a login only for this one"}
 # Values only the user can know.
 FREE_TEXT = {"ssh_user", "vmid", "name", "note", "wait", "user", "text", "desc",
              "address", "port", "fingerprint", "dir", "worktree", "base", "since"}
@@ -4099,7 +4207,7 @@ class Completer:
         fn = getattr(self, "%s_%s" % (cmd, dest), None) or getattr(self, "any_" + dest, None)
         if fn:
             return fn(cur)
-        help_ = {"provider": PROVIDER_HELP, "type": TYPE_HELP}.get(dest) or ACTION_HELP.get(cmd, {})
+        help_ = {"provider": PROVIDER_HELP, "type": TYPE_HELP, "codex": CODEX_HELP}.get(dest) or ACTION_HELP.get(cmd, {})
         return [(c, help_.get(c, "")) for c in choices or []]
 
     def vms(self):

@@ -54,7 +54,7 @@ lab image build --node pve1                        # once per node; repeat to re
 
 `lab keys setup` goes through the Claude accounts `sr` knows on the Mac. `sr`
 tracks names, not tokens, so each account needs its own token for VMs. Run it
-again when a VM needs another Codex login.
+again after you add an account.
 
 After that, `lab new api-1` clones the newest image on the node, installs
 `sr`, Claude Code and Codex, and adds the keys. Images never contain keys.
@@ -64,11 +64,17 @@ After that, `lab new api-1` clones the newest image on the node, installs
 | `git` over SSH | nowhere | an SSH key made on the VM | removed from GitHub |
 | `gh` | Keychain, a login shared by every VM with less access than the Mac's | `~/.config/gh/hosts.yml` | deleted with the VM |
 | Claude | Keychain, one-year subscription token shared by every VM | the `sr` account's directory | deleted with the VM |
-| Codex | `~/.config/lab/keys/codex/` | `~/.codex/auth.json` | taken back for the next VM |
+| Codex | `~/.config/lab/keys/codex/` | `~/.codex/auth.json` | newest copy kept on the Mac |
 
-Codex replaces its tokens as it runs, so a login is only lent to one VM at a
-time. Delete VMs with `lab rm` while they are running, or the login has to be
-added again.
+VMs share one Codex login, like Claude's. Codex renews it about every 8 days, and
+the VM that renews first can sign the others out. `lab provision <vm>` fixes that:
+it sends the newest copy among the VMs that share it. If Codex refuses that one
+too, sign in again with `lab keys add codex <name>`, then provision.
+
+`lab provision <vm> --codex own` (or `lab new`) gives a VM a login of its own, which
+nothing else can sign out, and `--codex shared` goes back. `"share_codex": false` in
+the config makes separate logins the default: OpenAI advises one per machine.
+Delete VMs with `lab rm` while they are running, so that `lab` gets the newest copy.
 
 On a VM, `claude` and `codex` run through `sr`, in a shell or as
 `lab ssh api-1 -- claude`. Use `command claude` to bypass `sr`. `lab ssh`
