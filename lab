@@ -632,6 +632,152 @@ main </dev/null
 '''
 
 
+# --------------------------------------------------------------------------
+# Bootstrap: a freshly installed Proxmox node
+# --------------------------------------------------------------------------
+
+POOL = "tank"
+# Changes nothing. One JSON value per line, so that Python makes the decisions.
+NODE_PROBE = r'''
+main() {
+  json() { python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "$@"; }
+  . /etc/os-release
+  json uid "$(id -u)"
+  json hostname "$(hostname -s)"
+  json pve "$(pveversion 2>/dev/null | cut -d/ -f2)"
+  json codename "${VERSION_CODENAME:-}"
+  json pools "$(zpool list -H -o name 2>/dev/null)"
+  json storages "$(pvesm status 2>/dev/null | awk 'NR > 1 {print $1}')"
+  json guests "$( (qm list; pct list) 2>/dev/null | grep -cw running)"
+  json disks "$(lsblk -J -b -o NAME,PATH,TYPE,SIZE,MODEL,SERIAL,FSTYPE,PTTYPE,MOUNTPOINTS,RM,RO,TRAN)"
+}
+main </dev/null
+'''
+
+# zpool create runs without -f, so it also refuses a disk that is in use.
+NODE_POOL = r'''
+set -euo pipefail
+main() {
+  if ! grep -qsE '^[^#]*zfs_arc_max' /etc/modprobe.d/*.conf; then
+    # The limit the Proxmox installer sets: 10% of RAM, at most 16G.
+    arc=$(awk '/^MemTotal/ {b = $2 * 1024 / 10; m = 16 * 2^30; printf "%.0f", b < m ? b : m}' /proc/meminfo)
+    echo "options zfs zfs_arc_max=$arc" >> /etc/modprobe.d/zfs.conf
+    modprobe zfs
+    echo "$arc" > /sys/module/zfs/parameters/zfs_arc_max
+  fi
+  if ! zpool list "$POOL" >/dev/null 2>&1; then
+    if [ -n "$(wipefs -n "$DISK")" ] || [ "$(lsblk -n -o NAME "$DISK" | wc -l)" -ne 1 ]; then
+      echo "$DISK is not blank; nothing was changed on it" >&2
+      exit 1
+    fi
+    [ "$(lsblk -d -n -o SERIAL "$DISK" | xargs)" = "$SERIAL" ] || { echo "$DISK is now another disk" >&2; exit 1; }
+    # A name that stays the same when disks are added or moved.
+    id=$DISK
+    for l in /dev/disk/by-id/*; do
+      [ "$(readlink -f "$l")" = "$DISK" ] || continue
+      case $l in */nvme-eui.*|*/nvme-nvme.*|*/wwn-*) continue;; esac
+      id=$l; break
+    done
+    zpool create -o ashift=12 -O compression=lz4 "$POOL" "$id"
+  fi
+  if ! pvesm status --storage "$POOL" >/dev/null 2>&1; then
+    pvesm add zfspool "$POOL" --pool "$POOL" --content images,rootdir --nodes "$NODE"
+  fi
+  zpool list "$POOL"
+}
+main </dev/null
+'''
+
+NODE_REPOS = r'''
+set -euo pipefail
+main() {
+  cd /etc/apt/sources.list.d
+  for f in *.sources; do
+    [ -f "$f" ] && grep -q '^[^#]*enterprise\.proxmox\.com' "$f" || continue
+    awk 'BEGIN {RS = ""; ORS = "\n\n"}
+      /enterprise\.proxmox\.com/ {gsub(/(^|\n)Enabled:[^\n]*/, ""); sub(/^\n/, ""); $0 = $0 "\nEnabled: false"}
+      {print}' "$f" > "$f.lab-new"
+    cat "$f.lab-new" > "$f"
+    rm "$f.lab-new"
+  done
+  for f in *.list ../sources.list; do
+    [ -f "$f" ] && sed -i 's/^\([^#].*enterprise\.proxmox\.com\)/# \1/' "$f"
+  done
+  # Without --no-release-info, apt leaves out repositories it has not downloaded yet.
+  # grep -q would stop reading early, which pipefail can turn into a failure.
+  used() { apt-get indextargets --no-release-info --format '$(REPO_URI) $(COMPONENT)' | grep "$1" >/dev/null; }
+  if ! used 'pve-no-subscription$'; then
+    f=proxmox.sources
+    [ ! -e $f ] || f=lab-no-subscription.sources
+    cat > $f <<EOF
+Types: deb
+URIs: http://download.proxmox.com/debian/pve
+Suites: $CODENAME
+Components: pve-no-subscription
+Signed-By: /usr/share/keyrings/proxmox-archive-keyring.gpg
+EOF
+  fi
+  if used 'enterprise\.proxmox\.com'; then echo "an enterprise repository is still on" >&2; exit 1; fi
+  used 'pve-no-subscription$' || { echo "the no-subscription repository is not on" >&2; exit 1; }
+}
+main </dev/null
+'''
+
+# The upgrade is a unit of its own: losing the connection must not stop dpkg halfway.
+NODE_UPGRADE = r'''
+set -euo pipefail
+main() {
+  log=/var/log/lab-upgrade.log
+  if systemctl is-active -q lab-upgrade; then echo "an upgrade is already running; see $log" >&2; exit 1; fi
+  : > $log
+  systemd-run --quiet --collect --wait --unit=lab-upgrade --setenv=DEBIAN_FRONTEND=noninteractive \
+    bash -c "exec >>$log 2>&1; set -e; apt-get update -q
+      apt-get -yq -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold dist-upgrade" &
+  upgrade=$!
+  tail -n +1 -f --pid=$upgrade $log &
+  rc=0
+  wait $upgrade || rc=$?
+  wait $! || true
+  [ $rc -eq 0 ] || { echo "the upgrade failed; see $log" >&2; exit 1; }
+}
+main </dev/null
+'''
+
+# Prints the newest installed kernel if the node does not run it yet.
+NODE_KERNEL = r'''
+new=$(ls /boot/vmlinuz-*-pve 2>/dev/null | sed 's/.*vmlinuz-//' | sort -V | tail -n 1)
+[ -z "$new" ] || [ "$new" = "$(uname -r)" ] || echo "$new"
+'''
+
+
+def pool_disk(disks, wanted=None):
+    '''The blank disk to make the pool on. lab never erases a disk.'''
+    whole = [d for d in disks if d.get("type") == "disk" and not d.get("ro")
+             and not re.match(r"(zd|loop|ram|zram|nbd|rbd|sr|fd)\d", d["name"])]
+    blank = [d for d in whole if not (d.get("children") or d.get("fstype") or d.get("pttype")
+                                      or any(d.get("mountpoints") or []))]
+    listed = "\n  ".join("%s%s" % (describe_disk(d), "" if d in blank else ", not blank") for d in whole) or "none"
+    if wanted:
+        d = next((d for d in whole if wanted in (d["name"], d["path"], d.get("serial"))), None)
+        if not d:
+            raise LabError("no disk '%s'; the disks are:\n  %s" % (wanted, listed))
+        if d not in blank:
+            raise LabError("%s is not blank, and lab does not erase disks. If nothing on it matters, erase it on "
+                           "the node yourself, then try again" % describe_disk(d))
+        return d
+    blank = [d for d in blank if not d.get("rm") and d.get("tran") != "usb"]
+    if len(blank) != 1:
+        raise LabError("%s for the %s pool; the disks are:\n  %s%s" % (
+            "there is no blank disk" if not blank else "there is more than one blank disk", POOL, listed,
+            "\nChoose one with --pool-disk" if blank else ""))
+    return blank[0]
+
+
+def describe_disk(d):
+    return "%s: %s %s (serial %s)" % (d["path"], human_bytes(d.get("size")), (d.get("model") or "disk").strip(),
+                                      d.get("serial") or "unknown")
+
+
 def pick_storage(storages, wanted=None):
     ok = [s for s in storages if s.get("active") and "images" in (s.get("content") or "").split(",")]
     if wanted:
@@ -1848,6 +1994,15 @@ def rrsync_line(public_key, directory, source_ip, marker, now=None):
         source_ip, expiry, shlex.quote(directory), " ".join(public_key.split()[:2]), marker)
 
 
+def append_line(path, text):
+    """Add to a file in ~/.ssh, keeping what is there."""
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
+    with open(fd, "r+") as f:
+        old = f.read()
+        f.write(("" if not old or old.endswith("\n") else "\n") + text + "\n")
+
+
 def script_with(script, **env):
     head = "".join("%s=%s\n" % (k, shlex.quote(str(v))) for k, v in env.items())
     return head + script
@@ -2569,8 +2724,10 @@ class Lab:
             vmid = next(i for i in range(9001, 100000) if i not in used)
         elif vmid < 100 or vmid in used:
             raise LabError("VMID %s is invalid or already used" % vmid)
-        storage = pick_storage(remote_json(self.runner, node, [
-            "pvesh", "get", "/nodes/%s/storage" % node, "--output-format", "json"]) or [], a.storage)
+        self.build_image(node, vmid, a.storage, a.disk)
+        return 0
+
+    def public_keys(self):
         pubkeys = []
         for path in self.cfg["ssh_pubkeys"]:
             try:
@@ -2580,17 +2737,182 @@ class Lab:
                 raise LabError("could not read SSH public key: %s" % e)
         if not pubkeys or any("PRIVATE KEY" in k for k in pubkeys):
             raise LabError("ssh_pubkeys must list public key files")
+        return pubkeys
+
+    def build_image(self, node, vmid, storage=None, disk="60G"):
+        pubkeys = self.public_keys()
+        storage = pick_storage(remote_json(self.runner, node, [
+            "pvesh", "get", "/nodes/%s/storage" % node, "--output-format", "json"]) or [], storage)
         name = "lab-" + time.strftime("%Y%m%d-%H%M%S")
         eprint("building %s (%s) on %s, storage %s; this takes several minutes..." % (name, vmid, node, storage))
         rc = self.runner.script(node, script_with(
-            IMAGE_SCRIPT, VMID=vmid, NAME=name, STORAGE=storage, DISK=normalize_disk_size(a.disk),
+            IMAGE_SCRIPT, VMID=vmid, NAME=name, STORAGE=storage, DISK=normalize_disk_size(disk),
             IMAGE_URL=self.cfg["image_url"], PACKAGES=",".join(self.cfg["image_packages"]),
             NODE_MAJOR=int(self.cfg["node_major"]), CIUSER=self.cfg.get("vm_user") or "calvin",
             PUBKEYS="\n".join(pubkeys), TAG=IMAGE_TAG, NOTE="Built by lab from " + self.cfg["image_url"]))
         if rc != 0:
             raise LabError("image build failed on %s (exit %s); see the output above" % (node, rc))
         print("built %s (%s) on %s; 'lab new --node %s' now uses it" % (name, vmid, node, node))
-        return 0
+
+    # ---- bootstrap ----
+    def cmd_bootstrap(self, a):
+        node = a.node
+        if node not in self.cfg["nodes"]:
+            raise LabError("%s is not one of the configured nodes (%s); add it to \"nodes\" in %s" % (
+                node, ", ".join(self.cfg["nodes"]), config_path()))
+        self.public_keys()
+        if not self.reach_node(a):
+            print("aborted")
+            return 1
+        info = self.probe_node(node)
+        vmid = int(self.cfg.get("default_template") or 9000)
+        vms, status = fetch_inventory(self.runner, [node])
+        if status.get(node) is not None:
+            raise LabError("%s: could not list its VMs: %s" % (node, status[node]))
+        vms = [v for v in vms if v.get("node") == node]
+        image = self.image_for(vms, node)
+        if not image and any(int(v["vmid"]) == vmid for v in vms):
+            raise LabError("VMID %d on %s is taken by something that is not a template" % (vmid, node))
+
+        # Decide everything, then ask once, before changing anything.
+        disk, todo = None, []
+        if POOL not in info["storages"]:
+            if POOL not in info["pools"]:
+                disk = pool_disk(info["disks"], a.pool_disk)
+                todo.append("make the ZFS pool %s on %s" % (POOL, describe_disk(disk)))
+            else:
+                todo.append("let Proxmox use the ZFS pool %s that is already there" % POOL)
+        todo += ["turn off the enterprise repositories and use no-subscription", "upgrade every package"]
+        if not image:
+            todo.append("build the VM image %d (Ubuntu, with lab's packages)" % vmid)
+        print("%s runs Proxmox %s. lab will:\n  %s" % (node, info["pve"], "\n  ".join(
+            "%d. %s" % x for x in enumerate(todo, 1))))
+        if image:
+            print("It already has the image %s (%s)." % (image.get("name"), image["vmid"]))
+        sys.stdout.flush()  # the steps write to stderr
+        if not a.yes:
+            if not sys.stdin.isatty():
+                raise LabError("nothing was changed; pass --yes to do this without asking")
+            if input("Continue? [y/N] ").strip().lower() not in ("y", "yes"):
+                print("aborted")
+                return 1
+
+        def step(label, script, **env):
+            eprint("== %s: %s" % (node, label))
+            if self.runner.script(node, script_with(script, **env)) != 0:
+                raise LabError("%s: %s failed; see the output above. It is safe to run this again" % (node, label))
+        if POOL not in info["storages"]:
+            step("ZFS pool", NODE_POOL, POOL=POOL, NODE=node, DISK=disk["path"] if disk else "",
+                 SERIAL=(disk.get("serial") or "").strip() if disk else "")
+        step("repositories", NODE_REPOS, CODENAME=info["codename"])
+        step("upgrade", NODE_UPGRADE)
+        if not image:
+            eprint("== %s: VM image" % node)
+            self.build_image(node, vmid)
+        print("%s is ready" % node)
+        return self.finish_kernel(node, a.reboot)
+
+    def reach_node(self, a):
+        """Make "ssh <node>" work: its address, its host key, then this Mac's key."""
+        node, ssh = a.node, self.ssh_settings(self.runner.target(a.node))
+        if a.address and ssh["hostname"] != a.address:
+            if not re.match(r"^[A-Za-z0-9][A-Za-z0-9.:-]*$", a.address):
+                raise LabError("invalid address '%s'; use an IP address or a host name" % a.address)
+            if ssh["hostname"] != node:
+                raise LabError("~/.ssh/config already says %s is at %s; change it there" % (node, ssh["hostname"]))
+        host, port = a.address or ssh["hostname"], int(ssh["port"])
+        # After a few refused logins, OpenSSH ignores an address for a while.
+        for wait in (0, 5, 10, 15):
+            if wait:
+                eprint("no answer from %s; trying again in %d seconds..." % (host, wait))
+                time.sleep(wait)
+            key, known = self.scan_host_key(host, port)
+            if key:
+                break
+        if not key:
+            raise LabError("no SSH server answered at %s%s" % (
+                host, "" if a.address else "; if that name is unknown, give the address: lab bootstrap %s 192.168.8.x" % node))
+        shown = fingerprint(key)
+        if known and key not in known:
+            raise LabError("%s shows a different host key (%s) than the one this Mac trusts; if you reinstalled it, "
+                           "run: ssh-keygen -R %s" % (host, shown, host))
+        if a.fingerprint and a.fingerprint != shown:
+            raise LabError("the fingerprint is %s, not %s" % (shown, a.fingerprint))
+        if not known and not a.fingerprint:
+            print("%s shows this SSH fingerprint:\n  %s\nTo check it, open Shell on the node's web page "
+                  "(https://%s:8006) and run:\n  ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub" % (host, shown, host))
+            if not sys.stdin.isatty():
+                raise LabError("not confirmed; pass --fingerprint %s if it is right" % shown)
+            if input("Does it match? [y/N] ").strip().lower() not in ("y", "yes"):
+                return False
+        folder = os.path.expanduser("~/.ssh")
+        if not known:
+            append_line(os.path.join(folder, "known_hosts"), "%s %s" % (
+                host if port == 22 else "[%s]:%d" % (host, port), key))
+        if ssh["hostname"] != host:
+            append_line(os.path.join(folder, "config"), "\n# Added by \"lab bootstrap\"\nHost %s\n  HostName %s\n  User root" % (
+                node, host))
+            if self.ssh_settings(self.runner.target(node))["hostname"] != host:
+                raise LabError("added %s to ~/.ssh/config, but ssh does not use it; check the file" % node)
+            print("added %s (%s) to ~/.ssh/config" % (node, host))
+        rc, _, err = self.runner.run(node, ["true"], connect_timeout=10)
+        if rc != 0 and "denied" in err.lower():
+            pub = os.path.expanduser(self.cfg["ssh_pubkeys"][0])
+            command = ["ssh-copy-id", "-f", "-i", pub, self.runner.target(node)]
+            if not sys.stdin.isatty():
+                raise LabError("%s does not have this Mac's SSH key. In a terminal, run this again, or: %s" % (
+                    node, shlex.join(command)))
+            print("%s does not have this Mac's SSH key yet. Type its root password to add it." % node)
+            subprocess.run(command)
+            rc, _, err = self.runner.run(node, ["true"], connect_timeout=10)
+        if rc != 0:
+            raise LabError("could not log in to %s: %s" % (node, (err.strip().splitlines() or ["exit %s" % rc])[-1]))
+        return True
+
+    def probe_node(self, node):
+        rc, out, err = self.runner.run(node, "bash -c " + shlex.quote(NODE_PROBE))
+        try:
+            info = dict(json.loads(x) for x in out.splitlines())
+            info["disks"] = json.loads(info["disks"])["blockdevices"]
+            info["pools"], info["storages"] = info["pools"].split(), info["storages"].split()
+        except (ValueError, KeyError, TypeError):
+            raise LabError("could not inspect %s: %s" % (node, err.strip() or out.strip()[:200] or "exit %s" % rc))
+        if not info["pve"]:
+            raise LabError("%s does not run Proxmox VE; for other Linux computers use: lab machine add" % node)
+        if info["uid"] != "0":
+            raise LabError("lab must log in to %s as root; set 'User root' for it in ~/.ssh/config" % node)
+        if info["hostname"] != node:
+            raise LabError("that computer calls itself %s, not %s; nothing was changed on it" % (info["hostname"], node))
+        if int(info["pve"].split(".")[0]) < 9:
+            raise LabError("%s runs Proxmox %s; lab bootstrap needs version 9 or newer" % (node, info["pve"]))
+        return info
+
+    def finish_kernel(self, node, reboot):
+        kernel = check(self.runner, node, ["bash", "-c", NODE_KERNEL]).strip()
+        if not kernel:
+            return 0
+        guests = int(self.probe_node(node)["guests"] or 0)
+        if guests:
+            print("kernel %s starts at the next reboot; not rebooting now, because %d VMs or containers are running" % (
+                kernel, guests))
+            return 0
+        if not reboot and sys.stdin.isatty():
+            reboot = input("Reboot %s now to start kernel %s? [y/N] " % (node, kernel)).strip().lower() in ("y", "yes")
+        if not reboot:
+            print("kernel %s starts after: ssh %s reboot" % (kernel, self.runner.target(node)))
+            return 0
+        boot_id = ["cat", "/proc/sys/kernel/random/boot_id"]
+        old = check(self.runner, node, boot_id)
+        self.runner.run(node, ["systemctl", "reboot"], timeout=30)
+        eprint("rebooting %s..." % node)
+        end = time.monotonic() + 600
+        while time.monotonic() < end:
+            time.sleep(5)
+            rc, out, _ = self.runner.run(node, boot_id, timeout=15)
+            if rc == 0 and out != old:
+                print("%s is back, on kernel %s" % (node, check(self.runner, node, ["uname", "-r"]).strip()))
+                return 0
+        raise LabError("%s did not come back within 10 minutes" % node)
 
     # ---- keys ----
     def cmd_keys(self, a):
@@ -3884,6 +4206,17 @@ def build_parser():
     s.add_argument("--storage", help="Proxmox storage (default: chosen automatically)")
     s.add_argument("--disk", default="60G", help="disk size (default 60G)")
 
+    s = sub.add_parser("bootstrap", help="set up a freshly installed Proxmox node; safe to run again",
+                       description="Gives this Mac SSH access to the node, makes the ZFS pool tank on its blank disk, "
+                                   "switches to the no-subscription repository, upgrades every package and builds "
+                                   "the VM image. Shows the plan and asks first. It never erases a disk.")
+    s.add_argument("node")
+    s.add_argument("address", nargs="?", help="the node's IP address, if its name does not work yet")
+    s.add_argument("--pool-disk", metavar="DISK", help="blank disk for the pool, by name or serial (default: the only one)")
+    s.add_argument("--fingerprint", help="trust this host key without asking")
+    s.add_argument("--yes", action="store_true", help="do not ask before making the changes")
+    s.add_argument("--reboot", action="store_true", help="reboot without asking, if there is a new kernel")
+
     s = sub.add_parser("provision", help="install tools and keys on a VM or machine; safe to run again")
     s.add_argument("target")
     target_opts(s)
@@ -4079,7 +4412,7 @@ complete -o nosort -F _lab lab 2>/dev/null || complete -F _lab lab
 }
 
 # After these, the saved VM list is out of date.
-CHANGES_VMS = {"new", "resize", "image", "provision", "tag", "start", "stop", "reboot", "snap", "rm"}
+CHANGES_VMS = {"new", "resize", "image", "bootstrap", "provision", "tag", "start", "stop", "reboot", "snap", "rm"}
 CACHE_FRESH = 15  # seconds; an older list is still used, but refreshed in the background
 
 ACTION_HELP = {
@@ -4105,7 +4438,7 @@ REMOTE_COMMANDS = [("claude", "Claude Code, through sr"), ("codex", "Codex, thro
 CODEX_HELP = {"shared": "the login other VMs use", "own": "a login only for this one"}
 # Values only the user can know.
 FREE_TEXT = {"ssh_user", "vmid", "name", "note", "wait", "user", "text", "desc",
-             "address", "port", "fingerprint", "dir", "worktree", "base", "since"}
+             "address", "port", "fingerprint", "dir", "worktree", "base", "since", "pool_disk"}
 
 LIST_DIR = r"""
 cd

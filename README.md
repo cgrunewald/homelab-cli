@@ -22,6 +22,7 @@ Host pve1 pve2 pve3
 - `lab machine [ls | add <name> [user@host] | rm <name>]`: Linux machines that are not VMs
 - `lab ls [--type vm|machine|template] [--tag T] [--node N] [--all] [--ips] [--json]`
 - `lab info <target> [--json]`
+- `lab bootstrap <node> [address] [--pool-disk DISK] [--reboot]`: set up a freshly installed Proxmox node
 - `lab image build [--node pve1] [--storage tank] [--disk 60G]` / `lab image ls`
 - `lab new <name> [--node pve1] [--template 9000] [--cores 4] [--ram 8G] [--disk 60G] [--tags a,b] [--note "..."] [--no-provision] [--desktop]`
 - `lab nodes [--json]`: how much room each node has
@@ -173,11 +174,33 @@ To open VMs away from home, connect the router to the tailnet (GL.iNet Flint 2):
 
 Linux devices away from home also need `sudo tailscale set --accept-routes`.
 
+### A new Proxmox node
+
+Install Proxmox VE 9 with the node's final name (`pve2`) and a fixed address,
+leaving the disk for VMs blank. Then:
+
+```bash
+lab bootstrap pve2 192.168.8.12
+```
+
+The first time, it shows the node's SSH fingerprint and asks for the root
+password once, to add this Mac's key. If the name does not work yet, the address
+goes in `~/.ssh/config`. It then shows its plan and asks before it:
+
+1. makes the ZFS pool `tank` on the blank disk and lets Proxmox use it
+2. turns off the enterprise repositories and uses `pve-no-subscription`
+3. upgrades every package
+4. builds the VM image as template 9000, the same one `lab image build` makes
+
+If there is a new kernel, it offers to reboot. Running it again does only what is
+missing, plus any upgrades. It never erases a disk: a disk with anything on it is
+refused, and with several blank ones you choose with `--pool-disk`.
+
 ### Placement and limits
 
 Without `--node`, `lab new` picks the node with the largest share of RAM left,
 among those that are online, have an image and have room. Build an image on a
-new node with `lab image build --node pve2` before it can be picked.
+new node with `lab bootstrap` or `lab image build --node pve2` before it can be picked.
 
 `lab new`, `start`, `resize` and `reboot` refuse to go past these limits unless
 you add `--force`. Only running VMs and containers count towards RAM and CPU.

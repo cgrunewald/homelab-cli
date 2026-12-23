@@ -57,6 +57,9 @@ class FakeRunner:
             return 0, json.dumps({"exitcode": 0, "out-data": "ssh-ed25519 HOSTKEY root@x\n"}), ""
         return 0, "", ""
 
+    def target(self, node):
+        return node
+
     def script(self, node, script, timeout=0):
         self.scripts.append((node, script))
         return 0
@@ -168,6 +171,169 @@ class ImageTest(Base):
         l = self.make([vm(9000, "ubuntu", template=1)])
         self.call(l, "new", "a", "--no-start")
         self.assertIn(("pve1", ["qm", "clone", "9000", "100", "--name", "a"]), l.runner.calls)
+
+
+class BootstrapTest(Base):
+    KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+
+    @staticmethod
+    def disk(name, **kw):
+        return dict({"name": name, "path": "/dev/" + name, "type": "disk", "size": 2 << 40, "model": "KINGSTON",
+                     "serial": "S-" + name, "fstype": None, "pttype": None, "mountpoints": [None], "rm": False,
+                     "ro": False, "tran": "nvme"}, **kw)
+
+    def setUp(self):
+        super().setUp()
+        home = mock.patch.dict(os.environ, {"HOME": self.dir})
+        home.start()
+        self.addCleanup(home.stop)
+        self.l = self.make([vm(9000, "tpl", template=1)])  # pve1 has one; pve2 has nothing
+        self.config, self.known = os.path.join(self.dir, ".ssh/config"), os.path.join(self.dir, ".ssh/known_hosts")
+        self.l.scan_host_key = lambda host, port: (self.KEY, [])
+        self.l.ssh_settings = self.settings
+        self.info = {"uid": "0", "hostname": "pve2", "pve": "9.3.1", "codename": "trixie", "pools": "",
+                     "storages": "local\nlocal-lvm", "guests": "0"}
+        self.disks = [self.disk("nvme0n1", pttype="gpt", children=[{"name": "nvme0n1p1"}]), self.disk("nvme1n1")]
+        self.login, self.kernel = (0, "", ""), ""
+        self.plain, self.l.runner.run = self.l.runner.run, self.remote
+
+    def settings(self, address):
+        host = "pve2"
+        if os.path.exists(self.config):
+            with open(self.config) as f:
+                host = f.read().split("HostName ")[1].split()[0]
+        return {"hostname": host, "user": "root", "port": "22"}
+
+    def remote(self, node, argv, **kw):
+        if argv == ["true"]:
+            return self.login
+        if isinstance(argv, str):
+            info = dict(self.info, disks=json.dumps({"blockdevices": self.disks}))
+            return 0, "\n".join(json.dumps(x) for x in info.items()), ""
+        if lab.NODE_KERNEL in argv:
+            return 0, self.kernel, ""
+        return self.plain(node, argv, **kw)
+
+    def boot(self, *more):
+        return self.call(self.l, "bootstrap", "pve2", "192.168.8.12",
+                         *(more or ("--yes", "--fingerprint", lab.fingerprint(self.KEY))))
+
+    def scripts(self):
+        return [next(n for n in ("POOL", "REPOS", "UPGRADE", "IMAGE")
+                     if (lab.IMAGE_SCRIPT if n == "IMAGE" else getattr(lab, "NODE_" + n)) in s)
+                for _, s in self.l.runner.scripts]
+
+    def test_fresh_node(self):
+        self.boot()
+        self.assertEqual({n for n, _ in self.l.runner.scripts}, {"pve2"})
+        self.assertEqual(self.scripts(), ["POOL", "REPOS", "UPGRADE", "IMAGE"])
+        pool, image = self.l.runner.scripts[0][1], self.l.runner.scripts[3][1]
+        self.assertIn("DISK=/dev/nvme1n1\nSERIAL=S-nvme1n1\n", pool)
+        self.assertIn("VMID=9000\n", image)  # although pve1 uses that number too
+        self.assertIn("/dev/nvme1n1: 2T KINGSTON", self.out.getvalue())
+        with open(self.config) as f:
+            self.assertIn("Host pve2\n  HostName 192.168.8.12\n  User root\n", f.read())
+        with open(self.known) as f:
+            self.assertEqual(f.read(), "192.168.8.12 %s\n" % self.KEY)
+        self.assertEqual(os.stat(self.config).st_mode & 0o777, 0o600)
+
+    def test_again_does_only_what_is_missing(self):
+        self.info["storages"] += "\ntank"
+        self.l.runner.vms.append(vm(9000, "lab-1", node="pve2", template=1, tags="lab-image"))
+        self.boot()
+        self.assertEqual(self.scripts(), ["REPOS", "UPGRADE"])
+
+    def test_existing_pool_needs_no_disk(self):
+        self.info["pools"], self.disks = "tank", []
+        self.boot()
+        self.assertIn("DISK=''\n", self.l.runner.scripts[0][1])
+
+    def test_refuses_before_changing_anything(self):
+        for change, why in (({"hostname": "pve1"}, "calls itself pve1"), ({"pve": ""}, "does not run Proxmox"),
+                            ({"pve": "8.4.1"}, "9 or newer"), ({"uid": "1000"}, "as root")):
+            with mock.patch.dict(self.info, change), self.assertRaisesRegex(lab.LabError, why):
+                self.boot()
+        self.disks.pop()
+        with self.assertRaisesRegex(lab.LabError, "no blank disk(.|\n)*nvme0n1.*not blank"):
+            self.boot()
+        self.l.runner.vms.append(vm(9000, "web", node="pve2"))
+        with self.assertRaisesRegex(lab.LabError, "not a template"):
+            self.boot()
+        with self.assertRaisesRegex(lab.LabError, "not one of the configured nodes"):
+            self.call(self.l, "bootstrap", "pve9")
+        self.assertEqual(self.l.runner.scripts, [])
+
+    def test_asks_first(self):
+        with mock.patch("sys.stdin", io.StringIO("")), self.assertRaisesRegex(lab.LabError, "nothing was changed"):
+            self.boot("--fingerprint", lab.fingerprint(self.KEY))
+        with mock.patch("sys.stdin", mock.Mock(isatty=lambda: True)), mock.patch("builtins.input", return_value="n"):
+            self.boot("--fingerprint", lab.fingerprint(self.KEY))
+        self.assertEqual(self.l.runner.scripts, [])
+
+    def test_host_key(self):
+        with self.assertRaisesRegex(lab.LabError, "not SHA256:no"):
+            self.boot("--yes", "--fingerprint", "SHA256:no")
+        with mock.patch("sys.stdin", io.StringIO("y\n")), self.assertRaisesRegex(lab.LabError, "not confirmed"):
+            self.boot("--yes")
+        self.l.scan_host_key = lambda host, port: (self.KEY, ["ssh-ed25519 OTHER"])
+        with self.assertRaisesRegex(lab.LabError, "different host key"):
+            self.boot()
+        self.l.scan_host_key = lambda host, port: (None, [])
+        with mock.patch.object(lab.time, "sleep") as sleep, self.assertRaisesRegex(lab.LabError, "no SSH server"):
+            self.boot()
+        self.assertEqual(sleep.call_count, 3)
+        self.assertFalse(os.path.exists(self.known) or os.path.exists(self.config))
+
+    def test_first_login_types_the_password_into_ssh_copy_id(self):
+        self.login = (255, "", "root@pve2: Permission denied (publickey,password).")
+        with mock.patch("sys.stdin", io.StringIO("")), self.assertRaisesRegex(lab.LabError, "ssh-copy-id -f -i"):
+            self.boot()
+        ran = []
+
+        def copy(argv, **kw):
+            ran.append((argv, kw))
+            self.login = (0, "", "")
+        with mock.patch("sys.stdin", mock.Mock(isatty=lambda: True)), mock.patch.object(lab.subprocess, "run", copy):
+            self.boot()
+        self.assertEqual(ran, [(["ssh-copy-id", "-f", "-i", self.pub, "pve2"], {})])  # its input is the terminal
+        self.assertEqual(len(self.l.runner.scripts), 4)
+
+    def test_repository_check_sees_repositories_not_downloaded_yet(self):
+        self.assertIn("indextargets --no-release-info", lab.NODE_REPOS)
+
+    def test_failed_step_stops(self):
+        self.l.runner.script = lambda node, script, timeout=0: self.l.runner.scripts.append((node, script)) or 1
+        with self.assertRaisesRegex(lab.LabError, "ZFS pool failed"):
+            self.boot()
+        self.assertEqual(self.scripts(), ["POOL"])
+
+    def test_pool_disk(self):
+        used, blank = self.disks
+        usb, zvol = self.disk("sda", tran="usb"), self.disk("zd0")
+        self.assertIs(lab.pool_disk([used, blank, usb, zvol]), blank)
+        for kw in ({"fstype": "zfs_member"}, {"pttype": "gpt"}, {"children": [{}]}, {"mountpoints": ["/x"]}):
+            with self.subTest(kw), self.assertRaisesRegex(lab.LabError, "not blank"):
+                lab.pool_disk([dict(blank, **kw)], "nvme1n1")
+        other = self.disk("nvme2n1")
+        with self.assertRaisesRegex(lab.LabError, "more than one"):
+            lab.pool_disk([blank, other])
+        for name in ("nvme2n1", "/dev/nvme2n1", "S-nvme2n1"):
+            self.assertIs(lab.pool_disk([blank, other], name), other)
+        with self.assertRaisesRegex(lab.LabError, "no disk 'sdz'"):
+            lab.pool_disk([blank], "sdz")
+
+    def test_new_kernel(self):
+        self.kernel, self.info["guests"] = "7.1-pve\n", "2"
+        self.boot("--yes", "--reboot", "--fingerprint", lab.fingerprint(self.KEY))
+        self.assertNotIn(("pve2", ["systemctl", "reboot"]), self.l.runner.calls)
+        self.info["guests"] = "0"
+        ids = iter(["old", "new"])
+        plain = self.l.runner.run
+        self.l.runner.run = lambda n, argv, **kw: ((0, next(ids), "") if "/proc/sys/kernel/random/boot_id" in argv
+                                                   else plain(n, argv, **kw))
+        with mock.patch.object(lab.time, "sleep"):
+            self.boot("--yes", "--reboot", "--fingerprint", lab.fingerprint(self.KEY))
+        self.assertIn(("pve2", ["systemctl", "reboot"]), self.l.runner.calls)
 
 
 class KeysTest(Base):
