@@ -137,16 +137,60 @@ def load_config(path=None, env=None):
 KEEPALIVE = ["-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4"]
 
 
+def lookup(name):
+    """The IPv4 address of a host name, or None."""
+    try:
+        return socket.getaddrinfo(name, 22, socket.AF_INET, socket.SOCK_STREAM)[0][4][0]
+    except (OSError, UnicodeError):
+        return None
+
+
 class Runner:
     """Runs commands on Proxmox nodes over SSH. Tests substitute a fake."""
 
     def __init__(self, cfg, verbose=False):
         self.cfg = cfg
         self.verbose = verbose
+        self.last_address = {}  # node -> where it last answered (NodeMemory)
+        self._routes = {}
 
     def target(self, node):
         user = self.cfg.get("ssh_user")
         return "%s@%s" % (user, node) if user else node
+
+    def route(self, node):
+        """ssh options that find a node when its bare name means nothing here.
+
+        The home router knows "pve1"; through a VPN only "pve1.lan" may resolve, or
+        nothing at all. ~/.ssh/config has the last word when it gives an address. The
+        host key is still checked under the node's own name, so a wrong address fails.
+        """
+        if node not in self._routes:
+            self._routes[node] = self._find_route(node)
+        return self._routes[node]
+
+    def _find_route(self, node):
+        if "." in node or ":" in node:
+            return []
+        try:
+            p = subprocess.run(["ssh", "-G", "--", self.target(node)], stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, text=True, timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            return []
+        ssh = dict(x.split(" ", 1) for x in p.stdout.splitlines() if " " in x)
+        if p.returncode or ssh.get("hostname") != node or "proxyjump" in ssh or "proxycommand" in ssh:
+            return []
+        if lookup(node):
+            return []
+        found = lookup("%s.%s" % (node, self.cfg.get("domain") or "lan")) or self.last_address.get(node)
+        if not found:
+            return []
+        return ["-o", "HostName=" + found] + ([] if "hostkeyalias" in ssh else ["-o", "HostKeyAlias=" + node])
+
+    def address(self, node):
+        """The address a node has now, to remember it; None if ~/.ssh/config takes care of it."""
+        route = self.route(node)
+        return route[1].partition("=")[2] if route else lookup(node)
 
     def ssh_argv(self, node, remote_cmd, connect_timeout=None):
         ct = connect_timeout or self.cfg.get("connect_timeout", 2)
@@ -155,6 +199,7 @@ class Runner:
             "-o", "ConnectTimeout=%d" % int(ct),
             "-o", "BatchMode=yes",
             *KEEPALIVE,
+            *self.route(node),
             self.target(node),
             remote_cmd,
         ]
@@ -853,6 +898,36 @@ def is_machine(v):
 
 def kind(v):
     return "machine" if is_machine(v) else "template" if v.get("template") else "vm"
+
+
+class NodeMemory:
+    """Where each node last answered and which VMs it had, so that a node that
+    stops answering is reported instead of just vanishing."""
+
+    def __init__(self, path=None):
+        self.path, self.nodes = path, {}
+        with contextlib.suppress(OSError, ValueError):
+            if path:
+                with open(path) as f:
+                    d = json.load(f)
+                self.nodes = {k: v for k, v in d.items() if isinstance(v, dict)} if isinstance(d, dict) else {}
+
+    def addresses(self):
+        return {n: v["address"] for n, v in self.nodes.items() if v.get("address")}
+
+    def learn(self, vms, status, address):
+        new = dict(self.nodes)
+        for n in [n for n, error in status.items() if error is None]:
+            names = sorted(v.get("name") or str(v["vmid"]) for v in vms if v.get("node") == n and not v.get("template"))
+            new[n] = {"address": address(n) or (self.nodes.get(n) or {}).get("address"), "vms": names}
+        if new != self.nodes:
+            self.nodes = new
+            if self.path:
+                with contextlib.suppress(OSError):  # a memory, not needed to work
+                    write_private(self.path, json.dumps(new, indent=2, sort_keys=True) + "\n")
+
+    def vms(self, node):
+        return (self.nodes.get(node) or {}).get("vms") or []
 
 
 def ident(v):
@@ -2038,13 +2113,32 @@ class Lab:
         self.keys = Keys()
         self.machines = Machines()
         self.gh = gh
+        self.memory = NodeMemory()
+
+    def remember_nodes(self, path):
+        self.memory = NodeMemory(path)
+        self.runner.last_address = self.memory.addresses()
 
     def inventory(self):
         if self._inv is None:
             self._inv = fetch_inventory(self.runner, self.cfg["nodes"], self.verbose)
             if self.cache and None in self._inv[1].values():
                 write_cache(self.cache, self.cfg["nodes"], self._inv[0])
+            self.memory.learn(*self._inv, self.runner.address)
         return self._inv
+
+    def lost_nodes(self):
+        """{node: error} for nodes that answered before and do not now. One that never did is not news."""
+        return {n: e for n, e in self.inventory()[1].items() if e is not None and n in self.memory.nodes}
+
+    def warn_lost_nodes(self):
+        lost = self.lost_nodes()
+        if len(lost) == len(self.cfg["nodes"]) or self.verbose:
+            return  # already said
+        for n, error in lost.items():
+            had = self.memory.vms(n)
+            eprint("lab: warning: %s does not answer, so its VMs are missing here%s: %s" % (
+                n, " (last seen: %s)" % ", ".join(had) if had else "", error))
 
     def all_vms(self):
         return self.inventory()[0]
@@ -2057,7 +2151,13 @@ class Lab:
         vms, status = self.inventory()
         if not vms and status and all(s is not None for s in status.values()):
             raise LabError("no Proxmox nodes reachable")
-        return resolve(vms, target, node)
+        try:
+            return resolve(vms, target, node)
+        except LabError as e:
+            for n, error in self.lost_nodes().items():
+                if node in (None, n) and str(target).lower() in [x.lower() for x in self.memory.vms(n)]:
+                    raise LabError("%s was last seen on %s, which does not answer: %s" % (target, n, error))
+            raise e
 
     def find_any(self, target, node=None):
         """A machine, else a VM. A machine does not need Proxmox to be up."""
@@ -2245,6 +2345,8 @@ class Lab:
                 vms, status = self.inventory()
                 if status and all(s is not None for s in status.values()) and not machines:
                     return 2
+                if a.node is None or a.node in self.lost_nodes():
+                    self.warn_lost_nodes()
             machines = probing.result()
         if a.type == "template":
             vms = [v for v in vms if v.get("template")]
@@ -2545,6 +2647,10 @@ class Lab:
         vms, status = self.inventory()
         if status and all(s is not None for s in status.values()):
             raise LabError("no Proxmox nodes reachable")
+        self.warn_lost_nodes()  # a VM there may have this name already
+        for n in self.lost_nodes():
+            if a.name.lower() in [x.lower() for x in self.memory.vms(n)]:
+                raise LabError("%s has a VM named '%s', and does not answer now" % (n, a.name))
         mem_mb = parse_size_mb(a.ram) if a.ram is not None else None
         disk_size = normalize_disk_size(a.disk) if a.disk is not None else None
         if a.cores is not None and a.cores < 1:
@@ -3260,7 +3366,8 @@ class Lab:
             v = next((x for x in self.all_vms() + self.machines.all() if ident(x) == u), None)
             try:
                 if not v:
-                    raise LabError("it no longer exists")
+                    down = self.inventory()[1].get(u.partition("/")[0])
+                    raise LabError("its node does not answer (%s)" % down if down else "it no longer exists")
                 texts.append(self.connect(v)("reading the Codex login", "cat ~/.codex/auth.json"))
             except LabError as e:
                 eprint("lab: warning: could not check for a newer Codex login on %s: %s" % (v["name"] if v else u, e))
@@ -3731,7 +3838,7 @@ class Lab:
             argv = ["ssh"]
             if a.cmd and sys.stdin.isatty() and sys.stdout.isatty():
                 argv.append("-t")
-            argv += [self.runner.target(a.target)] + list(a.cmd or [])
+            argv += self.runner.route(a.target) + [self.runner.target(a.target)] + list(a.cmd or [])
             os.execvp("ssh", argv)
             return 0
         v = self.find_any(a.target, a.node)
@@ -3808,7 +3915,7 @@ class Lab:
 
         def argv(name):
             if name in self.cfg["nodes"]:
-                return ["ssh", "-o", "ConnectTimeout=10", self.runner.target(name), command]
+                return ["ssh", "-o", "ConnectTimeout=10"] + self.runner.route(name) + [self.runner.target(name), command]
             v = self.find_any(name)
             ip, key = self.locate(v, need_key=True)
             return ["ssh", "-o", "ConnectTimeout=10"] + self.ssh_args(v, key) + [
@@ -4452,6 +4559,10 @@ def cache_path():
     return os.path.join(base, "lab", "vms.json")
 
 
+def node_memory_path():
+    return os.path.join(os.path.dirname(config_path()), "nodes.json")
+
+
 def write_cache(path, nodes, vms):
     with contextlib.suppress(OSError):  # only completion needs it
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -4810,6 +4921,8 @@ def complete_main(argv, runner=None):
         with contextlib.redirect_stderr(io.StringIO()):  # never write over the prompt
             lab = Lab(load_config(), runner=runner)
             lab.cache = cache_path() if runner is None else None
+            if runner is None:
+                lab.remember_nodes(node_memory_path())
             if argv == ["refresh"]:
                 lab.inventory()
                 return 0
@@ -4876,6 +4989,8 @@ def main(argv=None, runner=None):
             cfg["ssh_user"] = a.ssh_user or None
         lab = Lab(cfg, runner=runner, verbose=a.verbose)
         lab.cache = cache_path() if runner is None else None
+        if runner is None:
+            lab.remember_nodes(node_memory_path())
         try:
             lab.command = a.command
             return getattr(lab, "cmd_" + a.command)(a) or 0

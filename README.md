@@ -4,7 +4,7 @@ Lightweight, zero-dependency Python 3 CLI for managing Proxmox VMs across `pve1`
 
 ## Design
 - **Single source of truth:** Proxmox VM config itself — native `tags` for labels, native `description` for notes, live resources via `pvesh get /cluster/resources --type vm --output-format json`, and live IPv4 via `qemu-guest-agent`.
-- **Standalone & clustered:** Queries reachable nodes in parallel, quietly skips offline nodes, and deduplicates by `(node, vmid)` once nodes are clustered.
+- **Standalone & clustered:** Queries reachable nodes in parallel, works with the nodes that answer, and deduplicates by `(node, vmid)` once nodes are clustered.
 
 ## Setup
 ```bash
@@ -17,6 +17,13 @@ Add to `~/.ssh/config`:
 Host pve1 pve2 pve3
   User root
 ```
+
+A node is found by its bare name, or the address in `~/.ssh/config`. Where the bare
+name means nothing, such as on another network with a VPN home, `lab` tries
+`<node>.lan` and then the address where the node last answered, and still checks
+its host key. When a node that answered before stops answering, `lab ls` says so and
+names the VMs it had. A node that never answered is only shown by `lab nodes` and
+`lab -v`. `lab` remembers this in `~/.config/lab/nodes.json`.
 
 ## Commands
 - `lab machine [ls | add <name> [user@host] | rm <name>]`: Linux machines that are not VMs

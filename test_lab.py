@@ -60,6 +60,12 @@ class FakeRunner:
     def target(self, node):
         return node
 
+    def route(self, node):
+        return []
+
+    def address(self, node):
+        return "192.168.8.11"
+
     def script(self, node, script, timeout=0):
         self.scripts.append((node, script))
         return 0
@@ -721,6 +727,77 @@ class InventoryTest(Base):
         self.assertEqual(sorted(got), ["a", "b", "fresh"])  # pve2 gave no list of its own
         self.assertEqual((got["a"]["status"], got["a"]["maxcpu"], got["a"]["tags"]), ("running", 8, ""))
         self.assertEqual((got["fresh"]["node"], got["fresh"]["type"]), ("pve1", "qemu"))
+
+
+class LostNodeTest(Base):
+    def lab(self, down=(), memory="nodes.json"):
+        l = self.make([vm(100, "a"), vm(101, "Ddd"), vm(102, "b", "pve2"), vm(9000, "tpl", template=1)])
+        run = l.runner.run
+        l.runner.run = lambda node, argv, **kw: (
+            (255, "", "ssh: Could not resolve hostname " + node) if node in down else run(node, argv, **kw))
+        l.remember_nodes(os.path.join(self.dir, memory))
+        return l
+
+    def test_a_node_that_stops_answering_is_reported_with_its_vms(self):
+        self.assertEqual(self.call(self.lab(), "ls"), 0)
+        self.assertEqual(self.err.getvalue(), "")
+        l = self.lab(down=["pve1"])
+        self.assertEqual(self.call(l, "ls", "--json"), 0)
+        self.assertEqual([v["name"] for v in json.loads(self.out.getvalue())], ["b"])
+        self.assertIn("pve1 does not answer, so its VMs are missing here (last seen: Ddd, a)", self.err.getvalue())
+        with self.assertRaisesRegex(lab.LabError, "ddd was last seen on pve1, which does not answer"):
+            l.find("ddd")
+        with self.assertRaisesRegex(lab.LabError, "no VM with name 'other'"):
+            l.find("other")
+        with self.assertRaisesRegex(lab.LabError, "pve1 has a VM named 'ddd', and does not answer"):
+            self.call(l, "new", "ddd")
+        # still remembered the next time, and well again once it answers
+        self.call(self.lab(down=["pve1"]), "ls")
+        self.assertIn("last seen: Ddd, a", self.err.getvalue())
+        self.call(self.lab(), "ls")
+        self.assertEqual(self.err.getvalue(), "")
+
+    def test_a_node_that_never_answered_is_not_news(self):
+        self.call(self.lab(down=["pve2"]), "ls")
+        self.assertEqual(self.err.getvalue(), "")
+
+    def test_a_login_on_a_silent_node_is_not_called_gone(self):
+        l = self.lab(down=["pve1"])
+        l.keys.codex_text, l.keys.keep_codex = lambda n: AUTH, lambda n, t: None
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            l.newest_codex("vm-1", ["pve1/100", "pve2/999"])
+        self.assertIn("pve1/100: its node does not answer", err.getvalue())
+        self.assertIn("pve2/999: it no longer exists", err.getvalue())
+
+    def test_a_damaged_memory_is_ignored(self):
+        for text in ("{", "[]", '{"pve1": 3}'):
+            with open(os.path.join(self.dir, "bad.json"), "w") as f:
+                f.write(text)
+            self.assertEqual(lab.NodeMemory(f.name).nodes, {})
+
+
+class RouteTest(unittest.TestCase):
+    def route(self, names, config="hostname pve1\n", last=None):
+        r = lab.Runner({"vm_user": "me", "domain": "lan"})
+        r.last_address = {"pve1": last} if last else {}
+        with mock.patch.object(lab, "lookup", names.get), mock.patch.object(
+                lab.subprocess, "run", return_value=types.SimpleNamespace(returncode=0, stdout=config)):
+            return r.route("pve1"), r.address("pve1"), r.ssh_argv("pve1", "x")
+
+    def test_bare_name_or_ssh_config_is_left_alone(self):
+        self.assertEqual(self.route({"pve1": "10.0.0.1"})[:2], ([], "10.0.0.1"))
+        self.assertEqual(self.route({"pve1.lan": "10.0.0.1"}, "hostname 10.0.0.9\n")[0], [])
+        self.assertEqual(self.route({"pve1.lan": "10.0.0.1"}, "hostname pve1\nproxyjump gate\n")[0], [])
+
+    def test_then_the_domain_then_the_last_address(self):
+        want = lambda ip: ["-o", "HostName=" + ip, "-o", "HostKeyAlias=pve1"]
+        route, address, argv = self.route({"pve1.lan": "10.0.0.1"}, last="10.0.0.2")
+        self.assertEqual((route, address), (want("10.0.0.1"), "10.0.0.1"))
+        self.assertEqual(argv[-2:], ["pve1", "x"])
+        self.assertIn("HostName=10.0.0.1", argv)
+        self.assertEqual(self.route({}, last="10.0.0.2")[0], want("10.0.0.2"))
+        self.assertEqual(self.route({})[:2], ([], None))
 
 
 class MachineTest(Base):
