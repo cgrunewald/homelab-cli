@@ -545,6 +545,79 @@ def fetch_ips_parallel(runner, vms):
     return out
 
 
+# --------------------------------------------------------------------------
+# Usage: what VMs and machines are doing right now
+# --------------------------------------------------------------------------
+
+# Prints key=value lines. Asked inside the VM, because Proxmox counts the disk
+# cache as used RAM and does not know how full the disk is.
+USAGE_PROBE = r'''
+echo "load=$(cut -d' ' -f1 /proc/loadavg)"
+echo "ram_used_kb=$(awk '/^MemTotal/ {t = $2} /^MemAvailable/ {a = $2} END {print t - a}' /proc/meminfo)"
+echo "disk_used_kb=$(df -Pk "${HOME:-/}" | awk 'NR==2 {print $3}')"
+'''
+
+
+def parse_usage(text):
+    d = dict(x.split("=", 1) for x in text.splitlines() if "=" in x)
+    kb = lambda k: int(d[k]) * 1024 if d.get(k, "").isdigit() else None
+    try:
+        load = float(d["load"])
+    except (KeyError, ValueError):
+        load = None
+    return {"load": load, "ram_used": kb("ram_used_kb"), "disk_used": kb("disk_used_kb")}
+
+
+# Runs on a node: asks all its VMs at once, over one SSH connection, because sshd
+# drops connections when many start together. Prints "<vmid> <JSON>" lines.
+USAGE_ASK = r'''
+probe=$1; shift
+for id; do
+  (out=$(qm guest exec "$id" --timeout 5 -- sh -c "$probe" 2>/dev/null | tr -d '\n'); printf '%s %s\n' "$id" "$out") &
+done
+wait
+'''
+
+
+def node_usage(runner, node, vmids):
+    """{vmid: usage} for the VMs that answered."""
+    rc, out, _ = runner.run(node, ["sh", "-c", USAGE_ASK, "usage", USAGE_PROBE] + vmids, timeout=20)
+    found = {}
+    for line in out.splitlines() if rc == 0 else []:
+        vmid, _, answer = line.partition(" ")
+        with contextlib.suppress(ValueError, AttributeError):  # no answer
+            found[int(vmid)] = parse_usage(json.loads(answer).get("out-data") or "")
+    return found
+
+
+def with_usage(runner, vms):
+    """The VMs with their usage, which is None where one is off or does not answer."""
+    ask = {}
+    for v in vms:
+        if v.get("status") == "running" and not v.get("template"):
+            ask.setdefault(v["node"], []).append(int(v["vmid"]))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(ask))) as ex:
+        got = dict(zip(ask, ex.map(lambda n: node_usage(runner, n, ask[n]), ask)))
+    return [dict(v, **got.get(v.get("node"), {}).get(int(v["vmid"]), parse_usage(""))) for v in vms]
+
+
+def usage_cells(v):
+    """CPU load, RAM and disk as "used of size"; "?" if something that is on did not say."""
+    on = v.get("status") in ("running", "online") and not v.get("template")
+
+    def cell(used, size, show):
+        if not on or size == "-":
+            return size
+        return "%s of %s" % ("?" if used is None else show(used), size)
+    return [cell(v.get("load"), str(v.get("maxcpu") or "-"), lambda x: "%.1f" % x),
+            cell(v.get("ram_used"), human_bytes(v.get("maxmem")), human_bytes),
+            cell(v.get("disk_used"), human_bytes(v.get("maxdisk")), human_bytes)]
+
+
+def usage_json(v):
+    return {"load": v.get("load"), "memory_used_bytes": v.get("ram_used"), "disk_used_bytes": v.get("disk_used")}
+
+
 def wait_for_ip(runner, node, vmid, timeout=45, interval=2, sleep=time.sleep, clock=time.monotonic):
     deadline = clock() + timeout
     while True:
@@ -2247,14 +2320,14 @@ class Lab:
 
     def probe(self, m):
         """What a machine is and whether it answers."""
-        rc, out, err = self.on(m, m["address"], m["host_key"], "bash -s", MACHINE_PROBE.encode(), timeout=8)
+        rc, out, err = self.on(m, m["address"], m["host_key"], "bash -s", (MACHINE_PROBE + USAGE_PROBE).encode(), timeout=8)
         if rc != 0:
             error = (err.strip().splitlines() or ["exit %s" % rc])[-1]
             changed = "verification failed" in err
             return {"status": "key changed" if changed else "offline", "error": error}
         d = dict(x.split("=", 1) for x in out.splitlines() if "=" in x)
         num = lambda k, by=1: int(d[k]) * by if d.get(k, "").isdigit() else None
-        return {"status": "online", "system": d.get("system"), "os": d.get("os"), "arch": d.get("arch"),
+        return {**parse_usage(out), "status": "online", "system": d.get("system"), "os": d.get("os"), "arch": d.get("arch"),
                 "cpus": num("cpus"), "maxcpu": num("cpus"), "maxmem": num("ram_kb", 1024),
                 "maxdisk": num("disk_kb", 1024), "uptime": num("uptime")}
 
@@ -2358,8 +2431,10 @@ class Lab:
             t = t.lower()
             vms = [v for v in vms if t in [x.lower() for x in vm_tags(v)]]
         vms.sort(key=lambda v: (v.get("node") or "", int(v.get("vmid"))))
-        ips = fetch_ips_parallel(self.runner, vms) if a.ips else {}
-        vms += machines
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
+            usage = ex.submit(with_usage, self.runner, vms)
+            ips = fetch_ips_parallel(self.runner, vms) if a.ips else {}
+            vms = usage.result() + machines
 
         if a.json:
             out = []
@@ -2369,7 +2444,7 @@ class Lab:
                     "status": v.get("status"), "template": bool(v.get("template")),
                     "cpus": v.get("maxcpu"), "memory_bytes": v.get("maxmem"),
                     "disk_bytes": v.get("maxdisk"), "uptime": v.get("uptime"),
-                    "tags": vm_tags(v),
+                    "tags": vm_tags(v), **usage_json(v),
                 }
                 if is_machine(v):
                     d.update(address=v["address"], user=v["user"], port=v["port"], os=v.get("os"))
@@ -2380,7 +2455,7 @@ class Lab:
             return 0
 
         c = Color(use_color())
-        headers = ["VMID", "NAME", "TYPE", "NODE", "STATUS", "CPU", "RAM", "DISK", "TAGS"]
+        headers = ["VMID", "NAME", "TYPE", "NODE", "STATUS", "CPU LOAD", "RAM", "DISK", "TAGS"]
         if a.ips:
             headers.append("IP")
         rows = []
@@ -2393,9 +2468,7 @@ class Lab:
                 c(kind(v), TYPE_COLORS[kind(v)]),
                 v.get("node") or "-",
                 c(status_, STATUS_COLORS.get(status_, "0")),
-                str(v.get("maxcpu") or "-"),
-                human_bytes(v.get("maxmem")),
-                human_bytes(v.get("maxdisk")),
+                *usage_cells(v),
                 c(",".join(tags), "35") if tags else "",
             ]
             if a.ips:
@@ -2421,18 +2494,18 @@ class Lab:
         if as_json:
             out = {k: m.get(k) for k in ("name", "type", "status", "error", "address", "user", "port", "os", "arch",
                                          "cpus", "uptime")}
-            print(json.dumps(dict(out, memory_bytes=m.get("maxmem"), disk_bytes=m.get("maxdisk"), tags=vm_tags(m),
+            print(json.dumps(dict(out, memory_bytes=m.get("maxmem"), disk_bytes=m.get("maxdisk"), tags=vm_tags(m), **usage_json(m),
                                   description=m["note"], fingerprint=fingerprint(m["host_key"])), indent=2))
             return 0
         c = Color(use_color())
+        cpu, ram, disk = usage_cells(m)
         for k, val in [
             ("Name", m["name"]), ("Type", "machine"),
             ("Address", "%s@%s%s" % (m["user"], m["address"], "" if m["port"] == 22 else " port %d" % m["port"])),
             ("Status", c(m["status"], STATUS_COLORS[m["status"]]) + (": " + m["error"] if m.get("error") else "")),
             ("Uptime", human_uptime(m.get("uptime"))),
             ("System", "%s, %s" % (m["os"], m["arch"]) if m.get("os") else "-"),
-            ("CPU", "%s cores" % (m.get("maxcpu") or "-")), ("RAM", human_bytes(m.get("maxmem"))),
-            ("Disk", human_bytes(m.get("maxdisk"))), ("Tags", ", ".join(vm_tags(m)) or "-"),
+            ("CPU load", cpu), ("RAM", ram), ("Disk", disk), ("Tags", ", ".join(vm_tags(m)) or "-"),
             ("Host key", fingerprint(m["host_key"])), ("Note", m["note"].replace("\n", "\n" + " " * 11) or "-"),
         ]:
             print("%-11s%s" % (k + ":", val))
@@ -2446,6 +2519,7 @@ class Lab:
         cfg = get_config(self.runner, node, vmid)
         snaps = self.snapshots(node, vmid)
         ips = guest_ips(self.runner, node, vmid) if v.get("status") == "running" else []
+        v = with_usage(self.runner, [v])[0]
         tags = vm_tags({"tags": cfg.get("tags", v.get("tags"))})
         desc = (cfg.get("description") or "").rstrip("\n")
         is_tpl = bool(v.get("template"))
@@ -2454,7 +2528,7 @@ class Lab:
                 "type": kind(v), "vmid": vmid, "name": v.get("name"), "node": node, "status": v.get("status"),
                 "template": is_tpl, "uptime": v.get("uptime"),
                 "cpus": v.get("maxcpu"), "memory_bytes": v.get("maxmem"),
-                "disk_bytes": v.get("maxdisk"), "ips": ips, "tags": tags,
+                "disk_bytes": v.get("maxdisk"), "ips": ips, "tags": tags, **usage_json(v),
                 "description": desc,
                 "snapshots": [{"name": s.get("name"), "description": s.get("description", ""),
                                "snaptime": s.get("snaptime")} for s in snaps],
@@ -2463,6 +2537,7 @@ class Lab:
         c = Color(use_color())
         status = "template" if is_tpl else (v.get("status") or "-")
         scode = "36" if is_tpl else STATUS_COLORS.get(status, "0")
+        cpu, ram, disk = usage_cells(v)
         fields = [
             ("VMID", str(vmid)),
             ("Name", v.get("name") or "-"),
@@ -2470,9 +2545,9 @@ class Lab:
             ("Node", node),
             ("Status", c(status, scode)),
             ("Uptime", human_uptime(v.get("uptime"))),
-            ("CPU", "%s cores" % (v.get("maxcpu") or "-")),
-            ("RAM", human_bytes(v.get("maxmem"))),
-            ("Disk", human_bytes(v.get("maxdisk"))),
+            ("CPU load", cpu),
+            ("RAM", ram),
+            ("Disk", disk),
             ("IP", ", ".join(ips) if ips else "-"),
             ("Tags", ", ".join(tags) if tags else "-"),
         ]

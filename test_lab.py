@@ -29,6 +29,7 @@ class FakeRunner:
         self.uuid = "4793d38e-fb8c-41a3-bdef-cdea0160d949"
         self.fail = None        # substring of a VM command that should fail
         self.ram, self.disk, self.lxc = {"pve1": 60}, 5, []  # GB per node, percent used, containers
+        self.usage = {}         # vmid -> what the usage script prints there
 
     def run(self, node, argv, timeout=60, connect_timeout=None):
         self.calls.append((node, [str(a) for a in argv]))
@@ -53,6 +54,9 @@ class FakeRunner:
         if s.startswith("pvesh get /nodes/") and "/status" in s and node in self.ram:
             return 0, json.dumps({"cpuinfo": {"cpus": 32}, "loadavg": ["0.1"],
                                   "memory": {"total": self.ram[node] << 30, "used": 1 << 30}}), ""
+        if "/proc/loadavg" in s:
+            return 0, "".join("%d %s\n" % (i, json.dumps({"exitcode": 0, "out-data": self.usage[i]})
+                                           if i in self.usage else "") for i in argv[5:]), ""
         if "ssh_host_ed25519" in s:
             return 0, json.dumps({"exitcode": 0, "out-data": "ssh-ed25519 HOSTKEY root@x\n"}), ""
         return 0, "", ""
@@ -777,6 +781,42 @@ class LostNodeTest(Base):
             self.assertEqual(lab.NodeMemory(f.name).nodes, {})
 
 
+class UsageTest(Base):
+    USAGE = "load=2.49\nram_used_kb=1572864\ndisk_used_kb=12582912\n"
+
+    def setUp(self):
+        super().setUp()
+        self.l = self.make([vm(100, "busy"), vm(101, "mute"), vm(102, "off", status="stopped"), vm(900, "tpl", template=1)])
+        self.l.runner.usage[100] = self.USAGE
+
+    def test_ls(self):
+        self.call(self.l, "ls", "--all")
+        lines = {x.split()[1]: x for x in self.out.getvalue().splitlines()}
+        self.assertRegex(lines["busy"], r"2\.5 of 4 +1\.5G of 8G +12G of 60G")
+        self.assertRegex(lines["mute"], r"\? of 4 +\? of 8G +\? of 60G")  # unknown is not idle
+        self.assertRegex(lines["off"], r"stopped +4 +8G +60G")
+        self.assertRegex(lines["tpl"], r"- +4 +8G +60G")
+        asked = [c[5:] for _, c in self.l.runner.calls if "/proc/loadavg" in " ".join(c)]
+        self.assertEqual(asked, [["100", "101"]])  # one connection for the whole node
+
+    def test_json(self):
+        self.call(self.l, "ls", "--json")
+        got = {d["name"]: (d["load"], d["memory_used_bytes"], d["disk_used_bytes"]) for d in json.loads(self.out.getvalue())}
+        self.assertEqual(got, {"busy": (2.49, 1536 << 20, 12 << 30), "mute": (None,) * 3, "off": (None,) * 3})
+
+    def test_info(self):
+        self.call(self.l, "info", "busy")
+        self.assertRegex(self.out.getvalue(), r"CPU load: +2\.5 of 4\nRAM: +1\.5G of 8G\nDisk: +12G of 60G")
+
+    def test_bad_answers_are_unknown(self):
+        self.assertEqual(lab.parse_usage("load=\nram_used_kb=x\nnoise\n"),
+                         {"load": None, "ram_used": None, "disk_used": None})
+
+    def test_script_runs_in_plain_sh(self):
+        for script in (lab.USAGE_PROBE, lab.USAGE_ASK):
+            self.assertEqual(lab.subprocess.run(["sh", "-n"], input=script, text=True).returncode, 0)
+
+
 class RouteTest(unittest.TestCase):
     def route(self, names, config="hostname pve1\n", last=None):
         r = lab.Runner({"vm_user": "me", "domain": "lan"})
@@ -878,6 +918,17 @@ class MachineTest(Base):
         self.call(self.l, "info", "box")
         self.assertIn("SHA256:", self.out.getvalue())
         self.assertEqual(self.l.runner.calls, [])  # works while Proxmox is down
+
+    def test_usage(self):
+        self.add()
+        self.replies["system=$(uname"] = self.PROBE + UsageTest.USAGE
+        self.call(self.l, "ls", "--type", "machine")
+        self.assertRegex(self.out.getvalue(), r"online +2\.5 of 16 +1\.5G of 32G +12G of 1G")
+        self.call(self.l, "info", "box", "--json")
+        self.assertIn('"load": 2.49', self.out.getvalue())
+        self.replies["system=$(uname"] = (255, "", "timed out")
+        self.call(self.l, "ls", "--type", "machine")
+        self.assertRegex(self.out.getvalue(), r"offline +- +- +-")
 
     def test_tag_and_note(self):
         self.add()
