@@ -1,5 +1,7 @@
 # lab
 
+![lab, spelled in rack slots and joined by one yellow cable](docs/assets/banner.svg)
+
 `lab` manages Proxmox VMs, and other Linux machines, from your terminal over SSH.
 It is for people with one or a few Proxmox nodes at home who make VMs often and want
 each one ready to use.
@@ -35,6 +37,18 @@ version. No nodes? `lab` also works with [Linux machines](docs/machines.md) alon
 
 ## Install
 
+With [Homebrew](https://brew.sh), on macOS or Linux:
+
+```bash
+brew install cgrunewald/tap/homelab-cli
+lab --version
+```
+
+This also installs tab completion, Python, and [sr](https://github.com/cgrunewald/sr), which
+`lab` asks for your Claude accounts if you turn on Claude logins.
+
+Or from a clone:
+
 ```bash
 git clone https://github.com/cgrunewald/homelab-cli.git
 cd homelab-cli
@@ -45,8 +59,8 @@ lab --version
 
 `~/.local/bin` must be on your `PATH`. To update, run `git pull` in the clone.
 
-A GitLab command-line tool is also named `lab`. If you use it, give the link another
-name. Everything works under another name except tab completion, and messages still
+A GitLab command-line tool is also named `lab`, and Homebrew cannot link both. If you use
+it, install from a clone and give the link another name. Everything works under another name except tab completion, and messages still
 say `lab`.
 
 ## Quickstart
