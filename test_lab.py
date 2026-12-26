@@ -5,6 +5,7 @@ import io
 import json
 import os
 import shutil
+import sys
 import tempfile
 import types
 import unittest
@@ -122,7 +123,7 @@ class Base(unittest.TestCase):
                                              provision=list(lab.PROVISION)), **settings))
         l = lab.Lab(cfg, runner=FakeRunner(vms))
         self.chain = FakeKeychain()
-        l.keys = lab.Keys(os.path.join(self.dir, "keys"), run=self.chain)
+        l.keys = lab.Keys(os.path.join(self.dir, "keys"), run=self.chain, store="keychain")
         l.gh = self.gh
         l.machines = lab.Machines(os.path.join(self.dir, "machines.json"))
         return l
@@ -289,6 +290,10 @@ class SettingsTest(ConfigTest):
         for kw in ({"return_value": "Some One"}, {"side_effect": KeyError("uid")}, {"side_effect": OSError()}):
             with mock.patch.object(lab.getpass, "getuser", **kw), self.assertRaisesRegex(lab.LabError, "vm_user"):
                 lab.vm_user({"vm_user": None})
+
+    def test_no_text_assumes_a_mac(self):
+        with open(os.path.join(HERE, "lab")) as f:
+            self.assertEqual([x for x in f if lab.re.search(r"\b(this|the|their|your) Mac\b", x)], [])
 
     def test_help_and_errors_name_nobody(self):
         texts = [lab.build_parser().format_help()]
@@ -831,6 +836,283 @@ class KeysSetupTest(Base):
         self.assertEqual(added, ["github", "main", "codex"])
 
 
+# Fake programs, with the exit codes and messages of the real ones. They log what they get.
+FAKE_STORE = r"""#!%s
+import json, os, shlex, sys
+d, tool, argv = os.environ["FAKE"], os.path.basename(sys.argv[0]), sys.argv[1:]
+state = open(d + "/state").read() if os.path.exists(d + "/state") else ""
+data = sys.stdin.read() if argv[0] in ("-i", "store") else ""
+with open(d + "/log", "a") as f:
+    f.write(json.dumps([tool] + argv + [data]) + "\n")
+items = json.load(open(d + "/items")) if os.path.exists(d + "/items") else {}
+def save():
+    with open(d + "/items", "w") as f:
+        json.dump(items, f)
+def end(code, err=""):
+    sys.stderr.write(err)
+    sys.exit(code)
+if tool == "security":
+    if state == "locked" and argv[0] != "-i":
+        end(36, "security: SecKeychainSearchCopyNext: User interaction is not allowed.\n")
+    if state == "locked":
+        end(36)
+    if argv[0] == "-i":
+        w = shlex.split(data)
+        items[w[w.index("-s") + 1] + " " + w[w.index("-a") + 1]] = w[w.index("-w") + 1]
+        save()
+        end(0)
+    key = argv[2] + " " + argv[4]
+    if key not in items:
+        end(44, "security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain.\n")
+    if argv[0] == "find-generic-password":
+        print(items[key])
+    else:
+        del items[key]
+        save()
+else:
+    if state == "broken":
+        end(1, "secret-tool: Cannot autolaunch D-Bus without X11 $DISPLAY\n")
+    key = argv[-3] + " " + argv[-1]
+    if argv[0] == "store":
+        if state == "locked":
+            end(1, "secret-tool: Cannot create an item in a locked collection\n")
+        items[key] = data
+        save()
+    elif argv[0] == "search":
+        if key in items:
+            print("[/1]\nlabel = x")
+            if state == "locked":
+                end(0, "secret-tool: Cannot get secret of a locked object\n")
+            print("secret = " + items[key])
+    elif state == "locked" or key not in items:
+        end(1)
+    elif argv[0] == "lookup":
+        sys.stdout.write(items[key])
+    else:
+        del items[key]
+        save()
+""" % sys.executable
+
+
+class ProgramsTest(ConfigTest):
+    """With only our own programs on PATH."""
+    def setUp(self):
+        super().setUp()
+        self.bin = os.path.join(self.dir, "bin")
+        os.mkdir(self.bin)
+        os.environ.update(PATH=self.bin, FAKE=self.dir)
+
+    def program(self, name, text):
+        path = os.path.join(self.bin, name)
+        with open(path, "w") as f:
+            f.write(text)
+        os.chmod(path, 0o755)
+
+    def state(self, text):
+        with open(os.path.join(self.dir, "state"), "w") as f:
+            f.write(text)
+
+    def log(self):
+        try:
+            with open(os.path.join(self.dir, "log")) as f:
+                return [json.loads(x) for x in f]
+        except FileNotFoundError:
+            return []
+
+
+class StoreTest(ProgramsTest):
+    STORES = {"keychain": "security", "secret-tool": "secret-tool", "file": None}
+
+    def keys(self, store):
+        if self.STORES.get(store):
+            self.program(self.STORES[store], FAKE_STORE)
+        return lab.Keys(os.path.join(self.dir, "keys-" + store), store=store)
+
+    def test_values_come_back_exactly(self):
+        odd = [b"x" * 2048, bytes(range(1, 256)) * 8, b"\xff\n\n", " a'b\"c $HOME `id` \\ \u00e9\r\n\t".encode(), b"-w", b"%s"]
+        for store in self.STORES:
+            k = self.keys(store)
+            for value in odd:
+                with self.subTest(store=store, value=value[:20]):
+                    k.set_secret("ONE", value)
+                    self.assertEqual(k.secret("ONE"), value)
+            k.set_secret("one", b"other")
+            self.assertEqual((k.secret("ONE"), k.secret("one")), (odd[-1], b"other"))
+            with self.assertRaisesRegex(lab.LabError, "2048"):
+                k.set_secret("ONE", b"x" * 2049)
+            k.remove_secret("one")
+            self.assertEqual((k.secret("ONE"), k.secret("one")), (odd[-1], None))
+
+    def test_logins(self):
+        for store in self.STORES:
+            with self.subTest(store):
+                k = self.keys(store)
+                k.add_claude("a.b-c_1", TOKEN)
+                k.add_github("me", GH_TOKEN)
+                again = lab.Keys(k.root, store=store)
+                self.assertEqual((again.claude_token("a.b-c_1"), again.github_token()), (TOKEN, GH_TOKEN))
+                k.remove("claude", "a.b-c_1")
+                with self.assertRaisesRegex(lab.LabError, "is not in %s; run: lab keys add claude a.b-c_1" % k.store.where):
+                    k.claude_token("a.b-c_1")
+                k.remove_github()
+                self.assertIsNone(k.store.get("lab-github", "vms"))
+                k.store.delete("lab-github", "vms")  # nothing there: not an error
+
+    def test_values_stay_out_of_arguments(self):
+        for store in ("keychain", "secret-tool"):
+            k = self.keys(store)
+            k.add_claude("work", TOKEN)
+            k.claude_token("work")
+            k.remove("claude", "work")
+        self.assertGreater(len(self.log()), 6)
+        for argv in self.log():
+            self.assertNotIn(TOKEN, str(argv[:-1]))
+
+    def test_keychain_commands_never_change(self):
+        # Saved items must stay reachable.
+        k = self.keys("keychain")
+        k.add_claude("work", TOKEN)
+        k.set_secret("ONE", b"v")
+        k.add_github("me", GH_TOKEN)
+        k.claude_token("work")
+        k.remove("claude", "work")
+        add = lambda service, name, value: [
+            ["security", "-i", 'add-generic-password -U -s %s -a "%s" -w "%s"\n' % (service, name, value)],
+            ["security", "find-generic-password", "-s", service, "-a", name, "-w", ""]]
+        self.assertEqual(self.log(), add("lab-claude", "work", TOKEN) + add("lab-secret", "ONE", "dg==")
+                         + add("lab-github", "vms", GH_TOKEN) + [
+            ["security", "find-generic-password", "-s", "lab-claude", "-a", "work", "-w", ""],
+            ["security", "delete-generic-password", "-s", "lab-claude", "-a", "work", ""]])
+
+    def test_a_failing_store_is_not_a_missing_secret(self):
+        for store, state, why in (("keychain", "locked", "not allowed"), ("secret-tool", "locked", "locked"),
+                                  ("secret-tool", "broken", "D-Bus")):
+            with self.subTest(store=store, state=state):
+                self.state("")
+                k = self.keys(store)
+                k.set_secret("ONE", b"v")
+                k.add_claude("work", TOKEN)
+                self.assertIsNone(k.secret("NOPE"))
+                self.state(state)
+                for act in (lambda: k.secret("ONE"), lambda: k.claude_token("work"), lambda: k.remove_secret("ONE"),
+                            lambda: k.remove("claude", "work")):
+                    with self.assertRaisesRegex(lab.LabError, "could not .*" + why) as e:
+                        act()
+                    self.assertIn(self.path, str(e.exception))
+                with self.assertRaisesRegex(lab.LabError, "could not save"):
+                    k.set_secret("TWO", b"v")
+                self.assertEqual((k.load()["claude"], list(k.load()["secrets"])), (["work"], ["ONE"]))
+                self.state("")
+                self.assertEqual(k.secret("ONE"), b"v")
+
+    def test_files_are_private(self):
+        k = self.keys("file")
+        os.makedirs(k.root, 0o755)
+        old = os.umask(0)
+        try:
+            for value in (b"first", b"second"):
+                k.set_secret("ONE", value)
+        finally:
+            os.umask(old)
+        seen = [os.path.join(d, x) for d, dirs, files in os.walk(os.path.join(k.root, "secrets")) for x in files]
+        self.assertEqual(len(seen), 1)  # nothing temporary is left
+        self.assertEqual(os.stat(seen[0]).st_mode & 0o777, 0o600)
+        d = os.path.dirname(seen[0])
+        while d != self.dir:
+            self.assertEqual(os.stat(d).st_mode & 0o777, 0o700, d)
+            d = os.path.dirname(d)
+        with mock.patch.object(lab.os, "replace", side_effect=OSError("disk full")), \
+                self.assertRaisesRegex(lab.LabError, "disk full"):
+            k.set_secret("ONE", b"third")
+        self.assertEqual(k.secret("ONE"), b"second")
+        self.assertEqual(os.listdir(os.path.dirname(seen[0])), [os.path.basename(seen[0])])
+        os.unlink(seen[0])
+        os.mkdir(seen[0])  # unreadable, even for root
+        for act in (lambda: k.secret("ONE"), lambda: k.remove_secret("ONE")):
+            with self.assertRaisesRegex(lab.LabError, "could not"):
+                act()
+
+    def test_auto(self):
+        for platform, store in (("darwin", lab.Keychain), ("linux", lab.SecretTool)):
+            with mock.patch.object(lab.sys, "platform", platform):
+                self.assertIs(type(lab.Keys(self.dir).store), store)
+                self.assertIs(type(lab.Lab(dict(lab.DEFAULTS)).keys.store), store)
+                self.assertIs(type(lab.Lab(dict(lab.DEFAULTS, secret_store="file")).keys.store), lab.Files)
+
+    def test_without_a_keyring_the_person_must_choose(self):
+        self.write({"nodes": ["pve1"]})
+        stdin = mock.Mock(isatty=lambda: False, buffer=io.BytesIO(b"s3cret"))
+        with mock.patch.object(lab.sys, "platform", "linux"), mock.patch.object(lab.sys, "stdin", stdin):
+            self.assertEqual(self.main("secrets", "set", "ONE"), 1)
+            said = self.err.getvalue()
+            for part in ("secret-tool is not installed", "libsecret-tools", '"secret_store": "file"', self.path, "not encrypted"):
+                self.assertIn(part, said)
+            self.assertEqual(os.listdir(os.path.dirname(self.path)), ["config.json"])
+            self.assertEqual(stdin.buffer.tell(), 0)  # said before the person typed anything
+            self.write({"nodes": ["pve1"], "secret_store": "file"})
+            self.assertEqual(self.main("secrets", "set", "ONE"), 0, self.err.getvalue())
+        self.assertEqual(self.out.getvalue(), "saved ONE in lab's unencrypted files\n")
+
+    def test_a_store_that_cannot_work_is_noticed_before_signing_in(self):
+        self.program("secret-tool", FAKE_STORE)
+        self.state("broken")
+        l = lab.Lab(dict(lab.DEFAULTS, secret_store="secret-tool"))
+        for add in (l.add_github, lambda: l.add_claude("main")):
+            with self.assertRaisesRegex(lab.LabError, "D-Bus"):  # not: gh or claude is not installed
+                add()
+
+
+class MissingProgramsTest(ProgramsTest):
+    BOX = NoNodesTest.BOX
+    BOX2 = dict(BOX, id="box2-id", name="box2", address="192.0.2.10", host_key="ssh-ed25519 BBBB")
+
+    def real(self, *argv):
+        """The whole program with the real runner."""
+        self.write({"nodes": ["pve1"], "vm_user": "me", "provision": list(lab.PROVISION)})
+        lab.write_private(os.path.join(os.path.dirname(self.path), "machines.json"), json.dumps([self.BOX, self.BOX2]))
+        self.out, self.err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(self.out), contextlib.redirect_stderr(self.err), \
+                mock.patch.object(lab, "lookup", return_value="192.0.2.11"), \
+                mock.patch.object(lab.sys, "stdin", mock.Mock(isatty=lambda: True)):
+            return lab.main(list(argv))
+
+    def test_each_is_named(self):
+        lab.write_private(os.path.join(self.dir, ".ssh", "id_ed25519.pub"), "ssh-ed25519 K me\n")
+        for program, *argv in (("ssh", "ls"), ("ssh", "ssh", "box"), ("ssh", "ssh", "pve1"), ("ssh", "run", "box", "--", "x"),
+                               ("ssh", "run", "box", "box2", "--", "x"), ("ssh", "agent", "events", "box/1"),
+                               ("ssh", "machine", "add", "new", "me@192.0.2.12"), ("ssh", "bootstrap", "pve1"),
+                               ("ssh", "cp", "box:a", "box2:b"), ("rsync", "cp", "box:a", self.dir),
+                               ("ssh", "provision", "box"), ("codex", "keys", "add", "codex"), ("ssh", "image", "build")):
+            with self.subTest(argv):
+                if argv[0] == "agent":
+                    with mock.patch.object(lab.Lab, "find_agent", return_value=(self.BOX, "1")):
+                        rc = self.real(*argv)
+                else:
+                    rc = self.real(*argv)
+                self.assertEqual(rc, 1)
+                self.assertIn("%s is not installed on this computer" % program, self.err.getvalue())
+
+    def test_gh_and_go(self):
+        with self.assertRaisesRegex(lab.LabError, "^gh is not installed on this computer$"):
+            lab.gh(["api", "user"])
+        with self.assertRaisesRegex(lab.LabError, "^go is not installed on this computer$"):
+            lab.build_sr(self.dir)
+        with self.assertRaisesRegex(lab.LabError, "could not build sr from /nowhere"):
+            lab.build_sr("/nowhere")
+
+    def test_a_closed_directory_on_path_is_no_traceback(self):
+        with mock.patch.object(lab.subprocess, "run", side_effect=PermissionError), \
+                self.assertRaisesRegex(lab.NotInstalled, "gh is not"):
+            lab.gh([])
+
+    def test_without_git_there_is_no_identity(self):
+        l = self.make([vm(100, "a")], provision=[])
+        self.assertEqual(self.call(l, "provision", "a"), 0)
+        self.assertEqual(self.err.getvalue().count("warning"), 0)
+        script = next(d for _, _, _, d in l.runner.vm_calls if "GIT_NAME=" in d)
+        self.assertIn("GIT_NAME=''\nGIT_EMAIL=''\n", script)
+
+
 class SecretsTest(Base):
     def sent(self, l):
         return {c.rsplit("/", 1)[1]: d for _, _, c, d in l.runner.vm_calls if "/.new &&" in c}
@@ -926,7 +1208,7 @@ class SSHTest(Base):
 
 
 class DesktopTest(Base):
-    def open(self, answer, *argv):
+    def open(self, answer, *argv, viewer=True):
         l = self.make([vm(100, "a")])
         real = l.runner.vm
         l.runner.vm = lambda *a, **kw: (0, answer, "") if real(*a, **kw)[0] == 0 else None
@@ -937,7 +1219,7 @@ class DesktopTest(Base):
             s = sock.return_value.__enter__.return_value
             s.getsockname.return_value, s.connect_ex.return_value = ("127.0.0.1", 5999), 0
             self.assertEqual(self.call(l, "desktop", *argv), 0)
-        return l, popen.call_args[0][0], run.call_args[0][0], tunnel
+        return l, popen.call_args[0][0], run.call_args[0][0] if viewer else None, tunnel
 
     def test_open(self):
         l, ssh, viewer, tunnel = self.open("/run/user/1000/lab-vnc.sock\n", "a")
@@ -947,6 +1229,36 @@ class DesktopTest(Base):
         self.assertEqual(viewer, ["open", "vnc://:%s@127.0.0.1:5999" % password.strip()])
         self.assertNotIn(password.strip(), command + str(ssh))
         tunnel.terminate.assert_called_once()
+
+    def test_open_on_linux(self):
+        url = "vnc://:pw@127.0.0.1:5999"
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(lab.sys, "platform", "linux"), \
+                mock.patch.dict(os.environ, {"PATH": d, "DISPLAY": ":0"}):
+            self.assertFalse(lab.open_url(url))  # no xdg-open
+            for code, opened in ((0, True), (3, False)):
+                with open(d + "/xdg-open", "w") as f:
+                    f.write('#!/bin/sh\necho noise; echo "$1" > "$0.log"; exit %d\n' % code)
+                os.chmod(d + "/xdg-open", 0o755)
+                self.assertEqual(lab.open_url(url), opened)
+                with open(d + "/xdg-open.log") as f:
+                    self.assertEqual(f.read(), url + "\n")
+            os.unlink(d + "/xdg-open.log")
+            os.environ.update(DISPLAY="", WAYLAND_DISPLAY="")
+            self.assertFalse(lab.open_url(url))
+            self.assertFalse(os.path.exists(d + "/xdg-open.log"))
+
+    def test_a_viewer_that_keeps_running_has_opened(self):
+        viewer = mock.Mock(**{"wait.side_effect": lab.subprocess.TimeoutExpired("xdg-open", 5)})
+        with mock.patch.object(lab.sys, "platform", "linux"), mock.patch.dict(os.environ, {"WAYLAND_DISPLAY": "w"}), \
+                mock.patch.object(lab.subprocess, "Popen", return_value=viewer):
+            self.assertTrue(lab.open_url("vnc://x"))
+        viewer.kill.assert_not_called()
+
+    def test_without_a_viewer_the_link_is_shown(self):
+        with mock.patch.object(lab, "open_url", return_value=False):
+            _, _, command, password = self.open("/run/user/1000/lab-vnc.sock\n", "a", viewer=False)[0].runner.vm_calls[0]
+        self.assertIn("open this in a VNC viewer: vnc://:%s@127.0.0.1:5999\n" % password.strip(), self.out.getvalue())
+        self.assertIn("desktop is open", self.out.getvalue())
 
     def test_bad_answers(self):
         for answer, message in (("missing", "lab desktop setup a"), ("/etc/x -oFoo", "unexpected")):
@@ -1337,7 +1649,7 @@ class MachineTest(Base):
         self.l.scan_host_key = lambda host, port: (self.KEY, ["ssh-ed25519 OTHER"])
         with self.assertRaisesRegex(lab.LabError, "different host key"):
             self.call(self.l, "machine", "add", "x", "--fingerprint", fp)
-        self.l.scan_host_key = lambda host, port: (self.KEY, [self.KEY])  # this Mac trusts it already
+        self.l.scan_host_key = lambda host, port: (self.KEY, [self.KEY])  # this computer trusts it already
         for reply, why in (((255, "", "me@box: Permission denied (publickey)."), "ssh-copy-id"),
                            ("system=Darwin\n", "Darwin")):
             self.replies["system=$(uname"] = reply
@@ -1472,7 +1784,7 @@ class MachineTest(Base):
         self.assertEqual(lab.rsync_remote_path("my dir/*.txt", "openrsync: protocol version 29"), "my\\ dir/*.txt")
         self.assertEqual(lab.rsync_remote_path("my dir", "rsync  version 3.4.1  protocol version 32"), "my dir")
 
-    def test_copy_goes_through_the_mac_if_needed(self):
+    def test_copy_goes_through_this_computer_if_needed(self):
         self.add()
         self.replies["mktemp -d ./"] = ""
         self.replies["case $DEST"] = "/home/me\n./\n"
@@ -1775,6 +2087,43 @@ class CopyTest(Base):
         for bad in ('/a"b', "/a\nb", "/a\\b"):
             with self.assertRaises(lab.LabError):
                 lab.rrsync_line("ssh-ed25519 K", bad, "10.0.0.1", "m")
+
+    def test_names_survive_every_rsync(self):
+        """With the rsync of this computer (they differ) and a fake ssh that runs the far side here."""
+        rsync = shutil.which("rsync")
+        if not rsync or lab.subprocess.run([rsync, "--version"], stdout=lab.subprocess.DEVNULL,
+                                           stderr=lab.subprocess.DEVNULL).returncode:
+            self.skipTest("rsync does not run on this computer")
+        names = ["a b.txt", "it's $HOME (1) & \"2\".txt", "back\\slash;x.txt", "#`id`!<é>|.txt"]
+        top = os.path.join(self.dir, "cp")
+        far, here, tools = (os.path.join(top, x) for x in ("far", "here", "bin"))
+        for d in (far, here, tools):
+            os.makedirs(d)
+        with open(tools + "/ssh", "w") as f:
+            f.write("#!/bin/sh\nwhile [ $# -gt 0 ]; do case $1 in -F|-l|-o) shift 2;; -*) shift;; *) break;; esac; done\n"
+                    "shift; cd %s && HOME=$PWD exec sh -c \"$*\"\n" % lab.shlex.quote(far))
+        os.chmod(tools + "/ssh", 0o755)
+        l = self.make([vm(100, "a")])
+        with mock.patch.dict(os.environ, {"PATH": tools + ":" + os.environ["PATH"]}):
+            def cp(src, dst):
+                # --progress writes to the real stdout.
+                with mock.patch.object(lab, "on_this_computer", quiet):
+                    self.assertEqual(self.call(l, "cp", src, dst), 0)
+            real = lab.on_this_computer
+            quiet = lambda argv, **kw: real(argv, **kw if "stdout" in kw else dict(kw, stdout=lab.subprocess.DEVNULL))
+            for name in names:
+                with self.subTest(name=name):
+                    with open(os.path.join(here, name), "w") as f:
+                        f.write(name)
+                    cp(os.path.join(here, name), "a:~/new dir/")
+                    cp("a:new dir/" + name, os.path.join(top, "back", ""))
+                    with open(os.path.join(top, "back", name)) as f:
+                        self.assertEqual(f.read(), name)
+                    cp(os.path.join(here, name), "a:" + name)
+                    self.assertTrue(os.path.exists(os.path.join(far, name)))
+            with self.subTest(name="wildcard"):
+                cp("a:new dir/*.txt", os.path.join(top, "all", ""))
+                self.assertEqual(sorted(os.listdir(os.path.join(top, "all"))), sorted(names))
 
     def test_refuses(self):
         l = self.make([vm(100, "a")])
@@ -2152,7 +2501,14 @@ printf 'printf "#!/bin/sh\\\\n" > ~/.local/bin/%s; chmod 755 ~/.local/bin/%s\\n'
         for text in (lab.skill_text(vm(100, "a"), "a.lan"), lab.skill_text(box, "192.0.2.60")):
             self.assertNotIn("tailnet", text)
             self.assertNotIn("@", lab.re.sub(r"\S+@\S+\.\w+", "", text))
-        self.assertIn("home network or tailnet", lab.skill_text(box, "box.x.ts.net", tailnet=True))
+        self.assertIn("on the tailnet itself", lab.skill_text(box, "box.x.ts.net", tailnet=True))
+
+    def test_skill_warns_about_the_vpn_everywhere(self):
+        box = {"type": "machine", "name": "box"}
+        for text in (lab.skill_text(vm(100, "a"), "a.lan"), lab.skill_text(box, "192.0.2.60"),
+                     lab.skill_text(box, "box.x.ts.net", tailnet=True)):
+            self.assertIn("on another device, on the home network, or a VPN into it, so", text)
+            self.assertIn("Anyone on the home network, or a VPN into it, can open", text)
 
     def test_router_that_does_not_know_the_name(self):
         l = self.ready(["claude"])
@@ -2160,8 +2516,8 @@ printf 'printf "#!/bin/sh\\\\n" > ~/.local/bin/%s; chmod 755 ~/.local/bin/%s\\n'
         l.runner.vm = lambda ip, key, command, data=b"", **kw: (1, "", "long\nstory") if lab.REGISTER_NAME.encode() in data \
             else real(ip, key, command, data, **kw)
         self.assertEqual(self.call(l, "provision", "a"), 0)
-        said = [x for x in self.err.getvalue().splitlines() if "does not know" in x]
-        self.assertEqual(said, ["a: the router does not know a.lan; use the address 192.0.2.50 instead"])
+        said = [x for x in self.err.getvalue().splitlines() if "the router" in x]
+        self.assertEqual(said, ["a: could not confirm that the router knows a.lan; use the address 192.0.2.50 instead"])
         self.assertNotIn("incomplete", self.err.getvalue())
         self.assertNotIn("story", self.err.getvalue())
         self.assertEqual(self.out.getvalue(), "a is ready at 192.0.2.50: lab ssh a\n")

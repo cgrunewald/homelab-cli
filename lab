@@ -368,12 +368,10 @@ class Runner:
         if self.verbose:
             eprint("[lab] " + shlex.join(cmd))
         try:
-            p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                               text=True, timeout=timeout)
+            p = on_this_computer(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 text=True, timeout=timeout)
         except subprocess.TimeoutExpired:
             return 255, "", "timed out after %ss" % timeout
-        except FileNotFoundError:
-            raise LabError("ssh client not found on this machine")
         return p.returncode, p.stdout, p.stderr
 
     def script(self, node, script, timeout=3600):
@@ -382,7 +380,7 @@ class Runner:
         if self.verbose:
             eprint("[lab] " + shlex.join(cmd))
         try:
-            return subprocess.run(cmd, input=script, text=True, stdout=sys.stderr, timeout=timeout).returncode
+            return on_this_computer(cmd, input=script, text=True, stdout=sys.stderr, timeout=timeout).returncode
         except subprocess.TimeoutExpired:
             return 255
 
@@ -403,9 +401,9 @@ class Runner:
             if self.verbose:
                 eprint("[lab] " + shlex.join(cmd))
             try:
-                p = subprocess.run(cmd, input=data, timeout=timeout,
-                                   stdout=sys.stderr if stream else subprocess.PIPE,
-                                   stderr=None if stream else subprocess.PIPE)
+                p = on_this_computer(cmd, input=data, timeout=timeout,
+                                     stdout=sys.stderr if stream else subprocess.PIPE,
+                                     stderr=None if stream else subprocess.PIPE)
             except subprocess.TimeoutExpired:
                 return 255, "", "timed out after %ss" % timeout
         return (p.returncode, (p.stdout or b"").decode("utf-8", "replace"),
@@ -1320,15 +1318,15 @@ def newest_image(vms, node):
 
 
 # --------------------------------------------------------------------------
-# Keys kept on this Mac
+# Keys kept on this computer
 # --------------------------------------------------------------------------
 
 ACCOUNT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-KEYCHAIN_SERVICE = "lab-claude"
+CLAUDE_SERVICE = "lab-claude"
 GITHUB_SERVICE = "lab-github"
 SECRET_SERVICE = "lab-secret"
 SECRET_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
-SECRET_MAX = 2048  # bytes; "security" reads short command lines
+SECRET_MAX = 2048  # bytes, in every store; "security" reads short command lines
 
 
 def write_private(path, text):
@@ -1343,17 +1341,156 @@ def write_private(path, text):
         raise
 
 
+class Store:
+    """Where secret values are kept: get, set and delete by service and name.
+
+    get returns None only if the store says that it has no such item. A locked
+    or broken store is a LabError, or people would make new logins for nothing.
+    """
+    where = tool = hint = None
+
+    def __init__(self, run=subprocess.run):
+        self.run = run
+
+    def call(self, argv, input=None):
+        try:
+            return self.run([self.tool] + argv, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            **({} if input is None else {"input": input}))
+        except (FileNotFoundError, PermissionError):
+            raise NotInstalled("%s is not installed on this computer%s" % (self.tool, self.advice()))
+
+    def error(self, what, p):
+        said = (p.stderr or "").strip().splitlines() or ["%s failed (exit %s)" % (self.tool, p.returncode)]
+        return LabError("%s: %s%s" % (what, said[-1].rstrip("."), self.advice()))
+
+    def check(self):
+        """Fail now if the store cannot work, rather than after the person signed in somewhere."""
+
+    def advice(self):
+        return "; " + self.hint % config_path() if self.hint else ""
+
+
+class Keychain(Store):
+    where, tool = "the Keychain", "security"
+    hint = 'the Keychain must be unlocked, and exists only on macOS; "secret_store" in %s chooses another place'
+    MISSING = 44  # its exit code for "no such item"
+
+    def get(self, service, name):
+        p = self.call(["find-generic-password", "-s", service, "-a", name, "-w"])
+        if p.returncode not in (0, self.MISSING):
+            raise self.error("could not read '%s' from the Keychain" % name, p)
+        return p.stdout.strip() if p.returncode == 0 else None
+
+    def set(self, service, name, value):
+        # Through stdin: arguments are visible to other processes.
+        p = self.call(["-i"], input='add-generic-password -U -s %s -a "%s" -w "%s"\n' % (service, name, value))
+        if p.returncode != 0 or self.get(service, name) != value:
+            raise LabError("could not save '%s' in the Keychain" % name)
+
+    def delete(self, service, name):
+        p = self.call(["delete-generic-password", "-s", service, "-a", name])
+        if p.returncode not in (0, self.MISSING):
+            raise self.error("could not remove '%s' from the Keychain" % name, p)
+
+
+class SecretTool(Store):
+    """The keyring of a Linux desktop (GNOME Keyring, KWallet...), through libsecret."""
+    where, tool = "the keyring", "secret-tool"
+    hint = ('lab keeps logins and secrets in the keyring: install secret-tool (package libsecret-tools or libsecret) '
+            'and unlock the keyring. Without one, set "secret_store": "file" in %s to keep them in files that only '
+            'your user can read, but that are not encrypted')
+
+    def check(self):
+        self.has(GITHUB_SERVICE, "vms")
+
+    def has(self, service, name):
+        """secret-tool exits with 1 and no message both for no item and for a locked one. Its search tells."""
+        p = self.call(["search", "service", service, "account", name])
+        if p.returncode != 0:
+            raise self.error("could not search the keyring", p)
+        return bool(p.stdout.strip())
+
+    def get(self, service, name):
+        p = self.call(["lookup", "service", service, "account", name])
+        if p.returncode == 0:
+            return p.stdout.strip()
+        if p.stderr.strip() or self.has(service, name):
+            raise self.error("could not read '%s' from the keyring" % name, p)
+        return None
+
+    def error(self, what, p):
+        p.stderr = p.stderr.strip() or "it is locked"
+        return super().error(what, p)
+
+    def set(self, service, name, value):
+        p = self.call(["store", "--label=lab: " + name, "service", service, "account", name], input=value)
+        if p.returncode != 0:
+            raise self.error("could not save '%s' in the keyring" % name, p)
+        if self.get(service, name) != value:
+            raise LabError("could not save '%s' in the keyring%s" % (name, self.advice()))
+
+    def delete(self, service, name):
+        p = self.call(["clear", "service", service, "account", name])  # also exits with 1 if there is none
+        if self.has(service, name):
+            raise self.error("could not remove '%s' from the keyring" % name, p)
+
+
+class Files(Store):
+    """Not encrypted, so only for people who ask for it."""
+    where = "lab's unencrypted files"
+
+    def __init__(self, root):
+        self.root = root
+
+    def path(self, service, name):
+        # The hash keeps names apart that differ only in case, which macOS ignores in file names.
+        return os.path.join(self.root, "secrets", service, "%s.%s" % (name, hashlib.sha256(name.encode()).hexdigest()[:8]))
+
+    def get(self, service, name):
+        try:
+            with open(self.path(service, name), errors="replace") as f:
+                return f.read().strip()
+        except FileNotFoundError:
+            return None
+        except OSError as e:
+            raise LabError("could not read '%s': %s" % (name, e))
+
+    def set(self, service, name, value):
+        path = self.path(service, name)
+        try:
+            os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+            for d in (self.root, os.path.join(self.root, "secrets"), os.path.dirname(path)):
+                os.chmod(d, 0o700)
+            write_private(path, value)
+        except OSError as e:
+            raise LabError("could not save '%s': %s" % (name, e))
+
+    def delete(self, service, name):
+        try:
+            os.unlink(self.path(service, name))
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            raise LabError("could not remove '%s': %s" % (name, e))
+
+
+def secret_store(choice, root, run=subprocess.run):
+    if choice == "auto":  # never "file": the person has to choose that
+        choice = "keychain" if sys.platform == "darwin" else "secret-tool"
+    return Files(root) if choice == "file" else Keychain(run) if choice == "keychain" else SecretTool(run)
+
+
 class Keys:
-    """Claude tokens (macOS Keychain) and Codex logins (0600 files).
+    """Tokens and secrets (in the secret store) and Codex logins (0600 files).
 
     A Claude token is shared by every VM. Codex rotates its tokens, so each
     login is lent to one VM at a time and taken back when the VM goes away.
     """
 
-    def __init__(self, root=None, run=subprocess.run):
+    def __init__(self, root=None, run=subprocess.run, store="auto"):
         self.root = root or os.path.join(os.path.dirname(config_path()), "keys")
         self.index = os.path.join(self.root, "index.json")
-        self.run = run
+        self.store = secret_store(store, self.root, run)
 
     def load(self):
         try:
@@ -1372,32 +1509,16 @@ class Keys:
     def codex_path(self, name):
         return os.path.join(self.root, "codex", name + ".json")
 
-    def keychain_get(self, service, name):
-        p = self.run(["security", "find-generic-password", "-s", service, "-a", name, "-w"],
-                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        return p.stdout.strip() if p.returncode == 0 else None
-
-    def keychain_set(self, service, name, value):
-        # Through stdin: arguments are visible to other processes.
-        p = self.run(["security", "-i"], text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                     input='add-generic-password -U -s %s -a "%s" -w "%s"\n' % (service, name, value))
-        if p.returncode != 0 or self.keychain_get(service, name) != value:
-            raise LabError("could not save '%s' in the Keychain" % name)
-
-    def keychain_delete(self, service, name):
-        self.run(["security", "delete-generic-password", "-s", service, "-a", name],
-                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-
     def claude_token(self, name):
-        token = self.keychain_get(KEYCHAIN_SERVICE, name)
+        token = self.store.get(CLAUDE_SERVICE, name)
         if token is None:
-            raise LabError("Claude token '%s' is not in the Keychain; run: lab keys add claude %s" % (name, name))
+            raise LabError("Claude token '%s' is not in %s; run: lab keys add claude %s" % (name, self.store.where, name))
         return token
 
     def add_claude(self, name, token):
         if not re.match(r"^sk-ant-oat[A-Za-z0-9_-]+$", token):
             raise LabError("that is not a subscription token from 'claude setup-token'")
-        self.keychain_set(KEYCHAIN_SERVICE, name, token)
+        self.store.set(CLAUDE_SERVICE, name, token)
         d = self.load()
         d["claude"] = sorted(set(d["claude"]) | {name})
         self.save(d)
@@ -1405,21 +1526,21 @@ class Keys:
     def github_token(self):
         if not self.load()["github"]:
             raise LabError("no GitHub login for VMs; run: lab keys setup")
-        token = self.keychain_get(GITHUB_SERVICE, "vms")
+        token = self.store.get(GITHUB_SERVICE, "vms")
         if token is None:
-            raise LabError("the GitHub token is not in the Keychain; run: lab keys add github")
+            raise LabError("the GitHub token is not in %s; run: lab keys add github" % self.store.where)
         return token
 
     def add_github(self, login, token):
         if not re.match(r"^(gho_|ghp_|github_pat_)[A-Za-z0-9_]+$", token):
             raise LabError("that is not a GitHub user token")
-        self.keychain_set(GITHUB_SERVICE, "vms", token)
+        self.store.set(GITHUB_SERVICE, "vms", token)
         d = self.load()
         d["github"] = login
         self.save(d)
 
     def remove_github(self):
-        self.keychain_delete(GITHUB_SERVICE, "vms")
+        self.store.delete(GITHUB_SERVICE, "vms")
         d = self.load()
         d["github"] = None
         self.save(d)
@@ -1443,7 +1564,7 @@ class Keys:
         if name not in d[provider]:
             raise LabError("no %s key named '%s'" % (provider, name))
         if provider == "claude":
-            self.keychain_delete(KEYCHAIN_SERVICE, name)
+            self.store.delete(CLAUDE_SERVICE, name)
             d["claude"].remove(name)
         else:
             if codex_users(d["codex"][name]):
@@ -1454,17 +1575,17 @@ class Keys:
         self.save(d)
 
     # Secrets are granted to a VM's UUID, since Proxmox reuses VM IDs. The
-    # index maps secret -> {uuid: VM name}; values are only in the Keychain.
+    # index maps secret -> {uuid: VM name}; values are only in the store.
     def set_secret(self, name, value):
         if not value or len(value) > SECRET_MAX or b"\0" in value:
             raise LabError("a secret must be 1 to %d bytes without NUL" % SECRET_MAX)
-        self.keychain_set(SECRET_SERVICE, name, base64.b64encode(value).decode())
+        self.store.set(SECRET_SERVICE, name, base64.b64encode(value).decode())
         d = self.load()
         d["secrets"].setdefault(name, {})
         self.save(d)
 
     def secret(self, name):
-        value = self.keychain_get(SECRET_SERVICE, name)
+        value = self.store.get(SECRET_SERVICE, name)
         try:
             return base64.b64decode(value or "", validate=True) or None
         except (binascii.Error, ValueError):
@@ -1472,7 +1593,7 @@ class Keys:
 
     def remove_secret(self, name):
         d = self.load()
-        self.keychain_delete(SECRET_SERVICE, name)
+        self.store.delete(SECRET_SERVICE, name)
         del d["secrets"][name]
         self.save(d)
 
@@ -1579,10 +1700,7 @@ def check_codex_login(text):
 
 
 def gh(argv, data=None):
-    try:
-        p = subprocess.run(["gh"] + argv, input=data, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    except FileNotFoundError:
-        raise LabError("gh is not installed on this machine")
+    p = on_this_computer(["gh"] + argv, input=data, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if p.returncode != 0:
         err = p.stderr.strip() or p.stdout.strip()
         if "public_key" in err or "404" in err:
@@ -1623,7 +1741,7 @@ description: This computer is @WHAT@, and the user works from other devices. Rea
 
 # Working on @NAME@
 
-You are on @WHAT@. The user is on another device, on the home network@ORTAILNET@, so `localhost` links do not work for them.
+You are on @WHAT@. The user is on another device, on the home network, or a VPN into it, so `localhost` links do not work for them.
 
 @RULES@
 
@@ -1659,8 +1777,8 @@ Vite, `allowedDevOrigins` in Next.js, `ALLOWED_HOSTS` in Django.
 
 ## Keep it private
 
-- Anyone on the home network@OR@ can open what listens on `0.0.0.0`. Add a
-  login to anything sensitive or able to run commands.
+- Anyone on the home network, or a VPN into it, can open what listens on `0.0.0.0`.
+  Add a login to anything sensitive or able to run commands.
 - Keep databases and other internal services on `127.0.0.1`. Docker's `-p` opens a
   port to everyone; use `-p 127.0.0.1:5432:5432` for those.
 - Do not put anything on the public internet (`tailscale funnel`, ngrok, Cloudflare
@@ -1676,11 +1794,11 @@ lab-run OPENAI_API_KEY -- npm start
 ```
 
 If one is missing, ask the user to run `lab secrets grant @NAME@ OPENAI_API_KEY` on
-their Mac.
+the computer where they use `lab`.
 
-## What the user can do from their Mac
+## What the user can do with lab
 
-The `lab` command is on their Mac, not here. Suggest these when they help:
+The `lab` command is on another computer of the user, not here. Suggest these when they help:
 
 - `lab ssh @NAME@` opens a shell, and `lab cp @NAME@:path .` copies files.
 @COMMANDS@'''
@@ -1715,9 +1833,9 @@ published with `tailscale serve status`, and undo it with
 
 
 def skill_text(v, host, tailnet=False):
-    parts = dict(SKILL_MACHINE if is_machine(v) else SKILL_VM, ORTAILNET="", OR="")
+    parts = dict(SKILL_MACHINE if is_machine(v) else SKILL_VM)
     if tailnet:
-        parts.update(ACCESS=parts["ACCESS"] + SKILL_TAILNET, ORTAILNET=" or the\ntailnet", OR=" or tailnet")
+        parts["ACCESS"] += SKILL_TAILNET
     text = SKILL_TEXT
     for k, x in dict(parts, MARK=SKILL_MARK, HOST=host, WHAT="'%s', %s" % (
             v["name"], "the user's Linux machine" if is_machine(v) else "a virtual machine in the user's homelab"),
@@ -1925,7 +2043,7 @@ while [ $# -gt 0 ] && [ "$1" != -- ]; do
   case $1 in ''|[0-9]*|*[!A-Za-z0-9_]*) usage;; esac
   f=/run/lab-secrets/$1
   if [ ! -r "$f" ]; then
-    echo "lab-run: no secret $1 here; on your Mac run: lab secrets push $(hostname)" >&2
+    echo "lab-run: no secret $1 here; on the computer where you use lab, run: lab secrets push $(hostname)" >&2
     exit 1
   fi
   v=$(cat "$f"; printf x)  # keep trailing newlines
@@ -2230,7 +2348,7 @@ def split_endpoint(s):
 
 
 def rsync_remote_path(path, version_text):
-    """Older rsyncs, like the Mac's, let the remote shell split a path at
+    """Older rsyncs, and the one in macOS, let the remote shell split a path at
     spaces. Wildcards are left for it to expand."""
     m = re.search(r"rsync\s+version v?(\d+)\.(\d+)\.(\d+)", version_text)
     if m and "openrsync" not in version_text and tuple(map(int, m.groups())) >= (3, 2, 4):
@@ -2292,7 +2410,7 @@ echo "$ip"
 ip -4 route get "$ip" | sed -n 's/.* src \([0-9.]*\).*/\1/p'
 '''
 
-# For computers that cannot reach each other: a tar stream through the Mac,
+# For computers that cannot reach each other: a tar stream through this one,
 # unpacked beside its target so that a cut connection leaves no half files.
 COPY_PACK = r'''
 set -eu
@@ -2332,11 +2450,36 @@ def append_line(path, text):
         f.write(("" if not old or old.endswith("\n") else "\n") + text + "\n")
 
 
-def on_this_computer(argv, **kw):
+def on_this_computer(argv, call=None, **kw):
+    """Run a local program, or start it with call, saying so if it is missing."""
     try:
-        return subprocess.run(argv, **kw)
-    except FileNotFoundError:
+        return (call or subprocess.run)(argv, **kw)
+    except (FileNotFoundError, PermissionError) as e:  # the second if PATH has a directory that is closed to us
+        if kw.get("cwd") and e.filename == kw["cwd"]:
+            raise
         raise NotInstalled("%s is not installed on this computer" % argv[0])
+
+
+def become(argv):
+    """Replace lab with a local program."""
+    on_this_computer(argv, call=lambda argv: os.execvp(argv[0], argv))
+
+
+def open_url(url):
+    """Open a link in the person's own viewer; False if that is not possible."""
+    try:
+        if sys.platform == "darwin":
+            return on_this_computer(["open", url]).returncode == 0
+        if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+            return False  # xdg-open would try a browser in this terminal
+        p = on_this_computer(["xdg-open", url], call=subprocess.Popen, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except NotInstalled:
+        return False
+    try:
+        return p.wait(timeout=5) == 0
+    except subprocess.TimeoutExpired:
+        return True  # on some desktops it is the viewer, and ends with it
 
 
 def script_with(script, **env):
@@ -2350,7 +2493,7 @@ def build_sr(src, arch="amd64"):
         out = os.path.join(d, "sr")
         env = dict(os.environ, GOOS="linux", GOARCH=arch, CGO_ENABLED="0")
         try:
-            p = subprocess.run(["go", "build", "-o", out, "."], cwd=src, env=env)
+            p = on_this_computer(["go", "build", "-o", out, "."], cwd=src, env=env)
         except OSError as e:
             raise LabError("could not build sr from %s: %s" % (src, e))
         if p.returncode != 0:
@@ -2395,7 +2538,7 @@ class Lab:
         self.runner = runner or Runner(cfg, verbose)
         self._inv = None
         self.cache = None  # file where tab completion finds the VM list
-        self.keys = Keys()
+        self.keys = Keys(store=cfg["secret_store"])
         self.machines = Machines()
         self.gh = gh
         self.memory = NodeMemory()
@@ -2578,9 +2721,9 @@ class Lab:
         return self.add_machine(a) if a.action == "add" else self.remove_machine(a)
 
     def scan_host_key(self, host, port):
-        """(key the machine shows now, keys this Mac already trusts for it)"""
+        """(key the machine shows now, keys this computer already trusts for it)"""
         def keys(argv):
-            p = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            p = on_this_computer(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
             return [" ".join(w[1:3]) for w in (x.split() for x in p.stdout.splitlines())
                     if len(w) >= 3 and w[1] == "ssh-ed25519"]
         found = keys(["ssh-keyscan", "-T", "5", "-p", str(port), "-t", "ed25519", host])
@@ -2589,7 +2732,7 @@ class Lab:
 
     def ssh_settings(self, address):
         """What ssh would use for this address, including ~/.ssh/config."""
-        p = subprocess.run(["ssh", "-G", "--", address], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        p = on_this_computer(["ssh", "-G", "--", address], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         if p.returncode != 0:
             raise LabError("invalid address '%s'" % address)
         return dict(x.split(" ", 1) for x in p.stdout.splitlines() if " " in x)
@@ -2615,7 +2758,7 @@ class Lab:
             raise LabError("that is the same machine as %s" % same["name"])
         shown = fingerprint(key)
         if known and key not in known:
-            raise LabError("%s shows a different host key (%s) than the one this Mac trusts; if you reinstalled it, "
+            raise LabError("%s shows a different host key (%s) than the one this computer trusts; if you reinstalled it, "
                            "run: ssh-keygen -R %s" % (host, shown, host if port == 22 else "'[%s]:%d'" % (host, port)))
         if a.fingerprint:
             if a.fingerprint != shown:
@@ -2633,7 +2776,7 @@ class Lab:
         info = self.probe(m)
         if info["status"] != "online":
             if "denied" in info["error"].lower():
-                raise LabError("%s did not accept this Mac's SSH key; run this, then try again: ssh-copy-id -p %d %s@%s"
+                raise LabError("%s did not accept this computer's SSH key; run this, then try again: ssh-copy-id -p %d %s@%s"
                                % (name, port, m["user"], m["address"]))
             raise LabError("could not log in to %s: %s" % (name, info["error"]))
         if info.get("system") != "Linux":
@@ -3335,7 +3478,7 @@ class Lab:
         return self.finish_kernel(node, a.reboot)
 
     def reach_node(self, a):
-        """Make "ssh <node>" work: its address, its host key, then this Mac's key."""
+        """Make "ssh <node>" work: its address, its host key, then this computer's key."""
         node, ssh = a.node, self.ssh_settings(self.runner.target(a.node))
         if a.address and ssh["hostname"] != a.address:
             if not re.match(r"^[A-Za-z0-9][A-Za-z0-9.:-]*$", a.address):
@@ -3356,7 +3499,7 @@ class Lab:
                 host, "" if a.address else "; if that name is unknown, give the address: lab bootstrap %s <address>" % node))
         shown = fingerprint(key)
         if known and key not in known:
-            raise LabError("%s shows a different host key (%s) than the one this Mac trusts; if you reinstalled it, "
+            raise LabError("%s shows a different host key (%s) than the one this computer trusts; if you reinstalled it, "
                            "run: ssh-keygen -R %s" % (host, shown, host))
         if a.fingerprint and a.fingerprint != shown:
             raise LabError("the fingerprint is %s, not %s" % (shown, a.fingerprint))
@@ -3382,10 +3525,10 @@ class Lab:
             pub = os.path.expanduser(self.cfg["ssh_pubkeys"][0])
             command = ["ssh-copy-id", "-f", "-i", pub, self.runner.target(node)]
             if not sys.stdin.isatty():
-                raise LabError("%s does not have this Mac's SSH key. In a terminal, run this again, or: %s" % (
+                raise LabError("%s does not have this computer's SSH key. In a terminal, run this again, or: %s" % (
                     node, shlex.join(command)))
-            print("%s does not have this Mac's SSH key yet. Type its root password to add it." % node)
-            subprocess.run(command)
+            print("%s does not have this computer's SSH key yet. Type its root password to add it." % node)
+            on_this_computer(command)
             rc, _, err = self.runner.run(node, ["true"], connect_timeout=10)
         if rc != 0:
             raise LabError("could not log in to %s: %s" % (node, (err.strip().splitlines() or ["exit %s" % rc])[-1]))
@@ -3459,7 +3602,7 @@ class Lab:
                 self.add_github()
             else:
                 self.keys.remove_github()
-                print("removed the GitHub login from this Mac; VMs that already have it keep it")
+                print("removed the GitHub login from this computer; VMs that already have it keep it")
             return 0
         if not a.provider or (not a.name and (a.action, a.provider) != ("add", "codex")):
             raise LabError("usage: lab keys %s claude|codex <name>" % a.action)
@@ -3467,7 +3610,7 @@ class Lab:
             raise LabError("invalid key name '%s'" % a.name)
         if a.action == "rm":
             self.keys.remove(a.provider, a.name)
-            print("removed %s/%s from this Mac; VMs that already have it keep it" % (a.provider, a.name))
+            print("removed %s/%s from this computer; VMs that already have it keep it" % (a.provider, a.name))
         elif a.provider == "claude":
             self.add_claude(a.name)
         else:
@@ -3475,7 +3618,7 @@ class Lab:
         return 0
 
     def sr_accounts(self, provider):
-        """Account names sr knows on this Mac. It tracks names, not tokens."""
+        """Account names sr knows on this computer. It tracks names, not tokens."""
         try:
             p = on_this_computer(["sr", "status", "--cached", "--json"], text=True, stdout=subprocess.PIPE)
             rows = json.loads(p.stdout) or []
@@ -3523,17 +3666,18 @@ class Lab:
         return 0
 
     def add_github(self):
-        """Sign in separately from this Mac's gh, whose token can do more."""
+        """Sign in separately from this computer's gh, whose token can do more."""
+        self.keys.store.check()
         env = {k: v for k, v in os.environ.items() if k not in ("GH_TOKEN", "GITHUB_TOKEN")}
         if sys.stdin.isatty():
             with tempfile.TemporaryDirectory(prefix="lab-gh-") as d:
-                # A file in d, so this Mac's own login in the Keychain is untouched.
+                # A file in d, so this computer's own login is untouched.
                 env["GH_CONFIG_DIR"] = d
                 if on_this_computer(["gh", "auth", "login", "-h", "github.com", "-p", "ssh", "--web",
                                    "--skip-ssh-key", "--insecure-storage"], env=env).returncode != 0:
                     raise LabError("gh auth login did not finish")
-                token = subprocess.run(["gh", "auth", "token", "-h", "github.com"], env=env, text=True,
-                                       stdout=subprocess.PIPE).stdout.strip()
+                token = on_this_computer(["gh", "auth", "token", "-h", "github.com"], env=env, text=True,
+                                         stdout=subprocess.PIPE).stdout.strip()
         else:
             token = sys.stdin.read().strip()  # such as a fine-grained token
         p = on_this_computer(["gh", "api", "user", "--jq", ".login"], env=dict(env, GH_TOKEN=token), text=True,
@@ -3548,6 +3692,7 @@ class Lab:
             eprint("lab: warning: VMs will use gh as %s, but lab adds their SSH keys to %s" % (login, mine))
 
     def add_claude(self, name):
+        self.keys.store.check()
         eprint("Approve in the browser, signed in to the Claude account you want as '%s'." % name)
         env = {k: v for k, v in os.environ.items() if not k.startswith(("ANTHROPIC_", "CLAUDE_CODE_"))}
         if on_this_computer(["claude", "setup-token"], env=env).returncode != 0:
@@ -3589,7 +3734,7 @@ class Lab:
         values = {n: self.keys.secret(n) for n in names}
         missing = [n for n in names if values[n] is None]
         if missing:
-            raise LabError("not in the Keychain: %s; run: lab secrets set <name>" % ", ".join(missing))
+            raise LabError("not in %s: %s; run: lab secrets set <name>" % (self.keys.store.where, ", ".join(missing)))
         run = run or self.connect(v)
         folder, prepare = SECRETS_DIR, SECRETS_PREPARE
         if is_machine(v):
@@ -3631,14 +3776,15 @@ class Lab:
                 if have[name]:
                     raise LabError("%s is granted to %s; revoke it first" % (name, ", ".join(have[name].values())))
                 self.keys.remove_secret(name)
-                print("removed %s from the Keychain" % name)
+                print("removed %s from %s" % (name, self.keys.store.where))
                 return 0
+            self.keys.store.check()
             if sys.stdin.isatty():
                 value = getpass.getpass("Value for %s (input is hidden): " % name).encode()
             else:
                 value = sys.stdin.buffer.read()  # kept exactly, for multi-line secrets
             self.keys.set_secret(name, value)
-            print("saved %s in the Keychain" % name)
+            print("saved %s in %s" % (name, self.keys.store.where))
             if have.get(name):
                 print("%s still has the old value; run: lab secrets push <vm>" % ", ".join(have[name].values()))
             return 0
@@ -3738,9 +3884,12 @@ class Lab:
         return step
 
     def run_setup(self, run, script, **shells):
-        """Install the tools, with GitHub's host keys and this Mac's git identity."""
+        """Install the tools, with GitHub's host keys and this computer's git identity."""
         def git(key):
-            p = subprocess.run(["git", "config", "--global", key], stdout=subprocess.PIPE, text=True)
+            try:
+                p = on_this_computer(["git", "config", "--global", key], stdout=subprocess.PIPE, text=True)
+            except NotInstalled:
+                return ""
             return p.stdout.strip()
         parts, hosts, failed = self.cfg["provision"], "", None
         if "github" in parts:
@@ -3813,7 +3962,7 @@ class Lab:
                            " && mv ~/.codex/.auth.new ~/.codex/auth.json", text)
 
     def newest_codex(self, name, users, here=""):
-        """The newest copy of a shared login among its users and this Mac."""
+        """The newest copy of a shared login among its users and this computer."""
         texts = [self.keys.codex_text(name)] + [here] * bool(here)
         for u in users:
             v = next((x for x in self.all_vms() + self.machines.all() if ident(x) == u), None)
@@ -3949,7 +4098,7 @@ class Lab:
             try:
                 run("DNS name", "bash -s", script_with(REGISTER_NAME, HOST=host))
             except LabError as e:  # many routers do not learn names, and the address works
-                eprint("%s: the router does not know %s; use the address %s instead" % (name, host, run.address))
+                eprint("%s: could not confirm that the router knows %s; use the address %s instead" % (name, host, run.address))
                 if self.verbose:
                     eprint("lab: %s" % e)
                 host = None
@@ -3994,10 +4143,11 @@ class Lab:
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
-        tunnel = subprocess.Popen(
+        tunnel = on_this_computer(
             ["ssh", "-N", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ExitOnForwardFailure=yes",
              "-o", "ServerAliveInterval=15", "-o", "ControlPath=none"] + self.pinned(key)
-            + ["-L", "127.0.0.1:%d:%s" % (port, path), "%s@%s" % (self.vm_user(), ip)], stdin=subprocess.DEVNULL)
+            + ["-L", "127.0.0.1:%d:%s" % (port, path), "%s@%s" % (self.vm_user(), ip)],
+            call=subprocess.Popen, stdin=subprocess.DEVNULL)
         try:
             for _ in range(100):
                 if tunnel.poll() is not None:
@@ -4009,7 +4159,7 @@ class Lab:
             else:
                 raise LabError("the SSH tunnel to %s did not open" % v["name"])
             url = "vnc://:%s@127.0.0.1:%d" % (password, port)
-            if sys.platform != "darwin" or subprocess.run(["open", url]).returncode != 0:
+            if not open_url(url):
                 print("open this in a VNC viewer: " + url)
             print("%s's desktop is open. Press Ctrl-C here to disconnect; programs on it keep running." % v["name"],
                   flush=True)
@@ -4125,7 +4275,7 @@ class Lab:
             raise LabError("invalid worktree name '%s'" % a.worktree)
         if a.base and a.base.startswith("-"):
             raise LabError("invalid base '%s'" % a.base)
-        # The shell here turns ~/code into this Mac's home; it means the home there.
+        # The shell here turns ~/code into this computer's home; it means the home there.
         home, where = os.path.expanduser("~"), a.dir or ""
         if where == home or where.startswith(home + "/"):
             where = "~" + where[len(home):]
@@ -4230,9 +4380,10 @@ class Lab:
         while True:
             script = script_with(AGENT_EVENTS, ID=sid, FROM=since + 1, FOLLOW=int(follow))
             command = "bash -c " + posix_quote(script)
-            p = subprocess.Popen(["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"] + self.ssh_args(v, key)
-                                 + ["%s@%s" % (self.user(v), ip), command], stdin=subprocess.DEVNULL,
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
+            p = on_this_computer(["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"] + self.ssh_args(v, key)
+                                 + ["%s@%s" % (self.user(v), ip), command], call=subprocess.Popen,
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 text=True, errors="replace")
             try:
                 for line in p.stdout:
                     if not line.endswith("\n"):
@@ -4325,7 +4476,7 @@ class Lab:
             if a.cmd and sys.stdin.isatty() and sys.stdout.isatty():
                 argv.append("-t")
             argv += self.runner.route(a.target) + [self.runner.target(a.target)] + list(a.cmd or [])
-            os.execvp("ssh", argv)
+            become(argv)
             return 0
         v = self.find_any(a.target, a.node)
         ip, key = self.locate(v)
@@ -4341,7 +4492,7 @@ class Lab:
             argv.append(self.vm_command(" ".join(a.cmd), v))
         if self.verbose:
             eprint("[lab] exec " + shlex.join(argv))
-        os.execvp("ssh", argv)
+        become(argv)
 
     def vm_user(self):
         return vm_user(self.cfg)
@@ -4411,7 +4562,7 @@ class Lab:
             full = argv(targets[0])
             if sys.stdin.isatty() and sys.stdout.isatty():
                 full.insert(1, "-t")
-            return subprocess.run(full).returncode
+            return on_this_computer(full).returncode
 
         if not all(t in self.cfg["nodes"] or self.machines.get(t) for t in targets):
             self.inventory()  # once, before the threads share it
@@ -4427,7 +4578,7 @@ class Lab:
                 show("lab: %s" % e)
                 return 255
             full[1:1] = ["-o", "BatchMode=yes"]
-            p = subprocess.Popen(full, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            p = on_this_computer(full, call=subprocess.Popen, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                  stderr=subprocess.STDOUT, text=True, errors="replace")
             for line in p.stdout:
                 show(line.rstrip("\r\n"))
@@ -4458,20 +4609,20 @@ class Lab:
             with open(config, "w") as f:
                 f.write(ssh_config(self.user(v), ip, key, self.port(v), peer) + "Host *\n  Include ~/.ssh/config\n")
             home = lambda p: p[2:] if p.startswith("~/") else "" if p == "~" else p
-            version = subprocess.run(["rsync", "--version"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                     text=True).stdout
+            version = on_this_computer(["rsync", "--version"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                       text=True).stdout
             remote = lambda p: peer + ":" + rsync_remote_path(home(p), version)
             if dname:
                 src, dst = spath, remote(dpath)
                 if dpath.endswith("/"):
-                    subprocess.run(["ssh", "-F", config, peer, "mkdir -p -- " + shlex.quote(
+                    on_this_computer(["ssh", "-F", config, peer, "mkdir -p -- " + shlex.quote(
                         home(dpath) or ".")], check=False)
             else:
                 src, dst = remote(spath), dpath
             if not dname and dst.endswith("/"):
                 os.makedirs(dst, exist_ok=True)
-            rc = subprocess.run(["rsync", "-a", "--partial", "--progress", "-e", "ssh -F " + config,
-                                 "--", src, dst]).returncode
+            rc = on_this_computer(["rsync", "-a", "--partial", "--progress", "-e", "ssh -F " + config,
+                                   "--", src, dst]).returncode
         if rc != 0:
             raise LabError("copy failed (rsync exit %s)%s" % (
                 rc, "; is rsync installed on %s?" % v["name"] if rc in (12, 127) else ""))
@@ -4500,7 +4651,7 @@ class Lab:
         source_ip, target_ip, mixed = sip, dip, is_machine(src) or is_machine(dst)
         relay = lambda why: self.relay(src, sip, skey, spath, dst, dip, dkey, directory, name, why)
         if mixed:
-            # The addresses this Mac uses may mean nothing to the sender.
+            # The addresses this computer uses may mean nothing to the sender.
             host = self.ssh_settings(dip)["hostname"] if is_machine(dst) else dip
             try:
                 target_ip, source_ip = at(src, sip, skey, "looking for a route", COPY_ROUTE, HOST=host,
@@ -4522,12 +4673,12 @@ class Lab:
         return v["port"] if is_machine(v) else 22
 
     def relay(self, src, sip, skey, spath, dst, dip, dkey, directory, name, why):
-        eprint("%s; copying %s -> %s through this Mac" % (why, src["name"], dst["name"]))
+        eprint("%s; copying %s -> %s through this computer" % (why, src["name"], dst["name"]))
         ssh = lambda v, ip, key, script: ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"] + self.ssh_args(
             v, key) + ["%s@%s" % (self.user(v), ip), "bash -c " + posix_quote(script)]
-        pack = subprocess.Popen(ssh(src, sip, skey, script_with(COPY_PACK, SRC=spath)), stdin=subprocess.DEVNULL,
-                                stdout=subprocess.PIPE)
-        unpack = subprocess.run(ssh(dst, dip, dkey, script_with(
+        pack = on_this_computer(ssh(src, sip, skey, script_with(COPY_PACK, SRC=spath)), call=subprocess.Popen,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+        unpack = on_this_computer(ssh(dst, dip, dkey, script_with(
             COPY_UNPACK, DIR=directory, NAME=name, CONTENTS=int(spath.endswith("/")))), stdin=pack.stdout,
             stderr=subprocess.PIPE, text=True)
         pack.stdout.close()
@@ -4540,22 +4691,22 @@ class Lab:
     def copy_direct(self, at, src, sip, skey, spath, dst, dip, dkey, directory, name, marker, source_ip, target_ip):
         with tempfile.TemporaryDirectory(prefix="lab-cp-", dir="/tmp") as d:
             key, sock = os.path.join(d, "key"), os.path.join(d, "agent")
-            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", marker, "-f", key], check=True)
+            on_this_computer(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", marker, "-f", key], check=True)
             with open(key + ".pub") as f:
                 line = rrsync_line(f.read(), directory, source_ip, marker)
-            agent = subprocess.Popen(["ssh-agent", "-D", "-a", sock], stdout=subprocess.DEVNULL,
+            agent = on_this_computer(["ssh-agent", "-D", "-a", sock], call=subprocess.Popen, stdout=subprocess.DEVNULL,
                                      stderr=subprocess.DEVNULL)
             try:
                 for _ in range(100):
                     if os.path.exists(sock):
                         break
                     time.sleep(0.05)
-                subprocess.run(["ssh-add", "-q", key], env=dict(os.environ, SSH_AUTH_SOCK=sock), check=True,
-                               stderr=subprocess.DEVNULL)
+                on_this_computer(["ssh-add", "-q", key], env=dict(os.environ, SSH_AUTH_SOCK=sock), check=True,
+                                 stderr=subprocess.DEVNULL)
                 at(dst, dip, dkey, "allowing the copy", COPY_ALLOW, LINE=line)
                 try:
                     eprint("copying %s -> %s" % (src["name"], dst["name"]))
-                    p = subprocess.run(["ssh", "-o", "ForwardAgent=" + sock] + self.ssh_args(src, skey) + [
+                    p = on_this_computer(["ssh", "-o", "ForwardAgent=" + sock] + self.ssh_args(src, skey) + [
                         "%s@%s" % (self.user(src), sip), "bash -s"], text=True, input=script_with(
                             COPY_SEND, CONFIG=ssh_config(self.user(dst), target_ip, dkey, self.port(dst)), SRC=spath, NAME=name))
                 finally:
@@ -4721,7 +4872,7 @@ def build_parser():
     p = argparse.ArgumentParser(
         prog="lab",
         description="Manage Proxmox VMs, and other Linux machines, over SSH. "
-                    "Tags and notes of VMs are stored in Proxmox; those of machines on this Mac.",
+                    "Tags and notes of VMs are stored in Proxmox; those of machines on this computer.",
         epilog="Targets may be a VMID (101) or the name of a VM or machine (claude-1, case-insensitive). "
                "Nodes are reached as 'ssh <node>'; set 'User root' for them in ~/.ssh/config, "
                "or pass --ssh-user root.",
@@ -4818,7 +4969,7 @@ def build_parser():
     s.add_argument("--disk", help="disk size (default: vm_disk in the config, 60G)")
 
     s = sub.add_parser("bootstrap", help="set up a freshly installed Proxmox node; safe to run again",
-                       description="Gives this Mac SSH access to the node, makes a ZFS pool on its blank disk, "
+                       description="Gives this computer SSH access to the node, makes a ZFS pool on its blank disk, "
                                    "switches to the no-subscription repository, upgrades every package and builds "
                                    "the VM image. Shows the plan and asks first. It never erases a disk.")
     s.add_argument("node")
@@ -4861,7 +5012,7 @@ def build_parser():
     s = sub.add_parser("agent", help="run claude or codex sessions on a VM or machine: start | ls | events | send | ...",
                        description='start <vm or machine> "prompt" [-- claude|codex options...], ls [vm or machine], '
                                    'events <id>, send <id> "prompt", wait <id>, stop <id>, rm <id>. The session keeps '
-                                   'running without this Mac.')
+                                   'running without this computer.')
     s.add_argument("action", choices=["start", "ls", "events", "send", "wait", "stop", "rm"])
     s.add_argument("target", nargs="?", metavar="vm|id")
     s.add_argument("text", nargs="*", metavar="prompt")
@@ -5029,8 +5180,8 @@ CACHE_FRESH = 15  # seconds; an older list is still used, but refreshed in the b
 ACTION_HELP = {
     "image": {"build": "build a new VM image", "ls": "list images"},
     "keys": {"ls": "list the logins VMs get", "setup": "set up logins from your sr accounts",
-             "add": "add or renew one login", "rm": "forget a login on this Mac"},
-    "secrets": {"ls": "list secrets and who has them", "set": "save a secret in the Keychain",
+             "add": "add or renew one login", "rm": "forget a login on this computer"},
+    "secrets": {"ls": "list secrets and who has them", "set": "save a secret on this computer",
                 "rm": "delete a secret", "grant": "give a VM secrets", "revoke": "take secrets from a VM",
                 "push": "send a VM its secrets again"},
     "snap": {"ls": "list snapshots", "create": "take a snapshot", "rollback": "return to a snapshot",
