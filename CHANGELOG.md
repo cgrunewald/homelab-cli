@@ -4,19 +4,37 @@
 
 ### Before you upgrade
 
-- `nodes` and `vm_user` have no built-in values any more, and `default_node` is unset. Run
-  `lab init`, or set them in `~/.config/lab/config.json`. Without `vm_user`, your local
-  username is used.
+- `nodes`, `vm_user` and `default_node` have no built-in values any more. Run `lab init`, or
+  set them in `~/.config/lab/config.json`. Without `vm_user`, your local username is used.
 - GitHub, Claude and Codex logins are now optional and off by default. To keep them all, set
-  `"provision": ["github", "claude", "codex"]`.
+  `"provision": ["github", "claude", "codex"]`. VMs that have a login keep it either way.
+- A setting with a wrong type or value is now an error that names it. An unknown setting gives
+  a warning.
 
 ### Added
 
-- `lab init` writes the configuration file.
-- `lab load` shows the current CPU load, RAM and disk use of VMs and machines.
-- `lab` runs on Linux computers as well as macOS. `secret_store` chooses where secrets are kept.
-- Settings for the storage pool, the network bridge and VLAN, and the size of new images.
-- `lab` warns about unknown settings and refuses values of the wrong type.
+- `lab init` asks for the basics, checks the nodes and writes the configuration file. With
+  options and `--yes` it works in scripts.
+- `lab load` shows the current CPU load, RAM and disk use of VMs and machines. `lab info` shows
+  them for one.
+- `lab` runs on Linux computers as well as macOS.
+- `secret_store` chooses where tokens and secrets are kept: `keychain` (macOS), `secret-tool`
+  (a Linux keyring) or `file` (not encrypted). The default, `auto`, is the Keychain on macOS,
+  as before, and `secret-tool` elsewhere.
+- Settings for the ZFS pool (`pool`), the network (`bridge`, `vlan`) and the size of new images
+  (`vm_cores`, `vm_ram`, `vm_disk`).
+- `lab` works without nodes, for Linux machines only.
+- `"domain": null` is for networks whose DNS does not know VMs. `lab` then uses addresses.
+
+### Changed
+
+- If the router does not learn a VM's name, provisioning gives you the address and no longer
+  counts as incomplete.
+- Tools are installed on a VM even if `gh` is signed out on your computer.
+- `lab keys setup` offers a Claude login named `main`, and a Codex login, also when `sr` is not
+  installed or knows no accounts.
+- A locked Keychain is reported as an error, not as a missing login.
+- A missing program, such as `gh` or `rsync`, is named in the error.
 
 ## 0.3.3 - 2026-12-24
 

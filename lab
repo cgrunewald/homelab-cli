@@ -1483,8 +1483,9 @@ def secret_store(choice, root, run=subprocess.run):
 class Keys:
     """Tokens and secrets (in the secret store) and Codex logins (0600 files).
 
-    A Claude token is shared by every VM. Codex rotates its tokens, so each
-    login is lent to one VM at a time and taken back when the VM goes away.
+    A Claude token is shared by every VM. Codex rotates its tokens, so lab notes
+    which VMs have a login, passes the newest copy between them, and takes it back
+    when the last one goes away. A VM can also have a login that no other gets.
     """
 
     def __init__(self, root=None, run=subprocess.run, store="auto"):
@@ -3590,7 +3591,8 @@ class Lab:
                 None if u is None else str(u), ", ".join(codex_users(u)) + (" (own)" if isinstance(u, dict) else ""))]
                      for n, u in sorted(d["codex"].items())]
             print(render_table(["PROVIDER", "NAME", "USED BY"], rows) if rows else
-                  "no keys yet; run: lab keys setup")
+                  "no keys yet; run: lab keys setup" if self.cfg["provision"] else
+                  "no keys yet, and VMs get none; to turn on the ones you want: " + self.turn_on(*PROVISION))
             return 0
         if a.action == "setup":
             return self.setup_keys()
@@ -3627,15 +3629,17 @@ class Lab:
         return [r["account"] for r in rows if r["provider"] == provider]
 
     def setup_keys(self):
-        """Offer a VM login for each part that is on: every Claude account in sr, and one Codex login."""
+        """Offer a VM login for each part that is on: every Claude account in sr (without
+        any, one named main), and one Codex login."""
         def ask(q):
             return input(q + " [Y/n] ").strip().lower() in ("", "y", "yes")
 
-        def accounts(provider):
-            try:
-                return self.sr_accounts(provider)
-            except NotInstalled:
-                return ["main"]
+        def accounts():
+            with contextlib.suppress(NotInstalled):
+                found = self.sr_accounts("claude")
+                if found:
+                    return found
+            return have["claude"] or ["main"]
         have, on = self.keys.load(), self.cfg["provision"]
         if not on:
             raise LabError("VMs get no logins, because all are off; turn on the ones you want, such as: "
@@ -3645,7 +3649,7 @@ class Lab:
                 print("github/%s: already set up" % have["github"])
             elif ask("Set up a GitHub login for gh on VMs?"):
                 self.add_github()
-        for name in accounts("claude") if "claude" in on else []:
+        for name in accounts() if "claude" in on else []:
             # On a VM, sr reserves "default" for the CLI's own login.
             key = "main" if name == "default" else name
             if key in have["claude"]:
@@ -3660,8 +3664,7 @@ class Lab:
             print("codex: already set up")
         elif None in logins:
             print("codex: a login is free for the next VM")
-        elif accounts("codex") and ask("Add a Codex login for %s?" % (
-                "VMs" if self.cfg["share_codex"] else "one more VM")):
+        elif ask("Add a Codex login for %s?" % ("VMs" if self.cfg["share_codex"] else "one more VM")):
             self.add_codex()
         return 0
 
@@ -5194,7 +5197,7 @@ ACTION_HELP = {
 }
 TYPE_HELP = {"vm": "Proxmox VMs", "machine": "other Linux machines", "template": "VM images"}
 PROVIDER_HELP = {"github": "GitHub login for git and gh", "claude": "Claude subscription login",
-                 "codex": "Codex login, lent to one VM at a time"}
+                 "codex": "Codex login, shared by VMs or for one"}
 REMOTE_COMMANDS = [("claude", "Claude Code, through sr"), ("codex", "Codex, through sr"), ("sr", "agent accounts"),
                    ("gh", "GitHub CLI"), ("git", ""), ("docker", ""), ("tmux", ""), ("lab-run", "use granted secrets")]
 CODEX_HELP = {"shared": "the login other VMs use", "own": "a login only for this one"}

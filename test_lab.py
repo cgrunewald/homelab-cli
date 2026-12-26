@@ -302,6 +302,50 @@ class SettingsTest(ConfigTest):
         self.assertNotRegex("".join(texts), r"pve\d")
 
 
+class UpgradeTest(ConfigTest):
+    """Files, Keychain items and VMs of version 0.3.3 work as they are."""
+    BOX = {"id": "b0", "name": "box", "type": "machine", "address": "192.0.2.9", "user": "me", "port": 22,
+           "host_key": "ssh-ed25519 AAAA", "tags": "lab-managed", "note": "", "added": ["gh", "claude/work"]}
+    INDEX = {"claude": ["work"], "github": "me", "secrets": {"ONE": {"4793d38e-fb8c-41a3-bdef-cdea0160d949": "a"}},
+             "codex": {"one": ["pve1/100", "machine/b0"], "two": {"own": "pve1/101"}, "three": "pve1/102",
+                       "four": None, "five": "stale"}}
+
+    def setUp(self):
+        super().setUp()
+        self.write(dict(self.OLD, provision=["github", "claude", "codex"]))
+        home = os.path.dirname(self.path)
+        files = {"keys/index.json": self.INDEX, "machines.json": [self.BOX], "agents.json": {"3fa9c1d2": "a"},
+                 "nodes.json": {"pve3": {"address": "192.0.2.13", "vms": ["far"]}}}
+        files.update({"keys/codex/%s.json" % n: json.loads(AUTH) for n in self.INDEX["codex"]})
+        for name, data in files.items():
+            lab.write_private(os.path.join(home, name), json.dumps(data))
+        self.chain, self.gh_keys = FakeKeychain(), [{"id": 7, "title": "lab/pve1/100/a", "key": "k"}]
+        self.chain.items.update({"work": TOKEN, "vms": GH_TOKEN, "ONE": "dg=="})
+        self.runner = FakeRunner([vm(100, "a", tags="lab-managed"), vm(101, "b", tags="lab-managed")])
+        for p in (mock.patch.object(lab, "gh", self.gh), mock.patch.object(lab.sys, "platform", "darwin")):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_files_and_items(self):
+        l = lab.Lab(self.load(), runner=self.runner)
+        l.keys.store.run = self.chain
+        self.assertEqual({k: v for k, v in l.keys.load().items() if k in self.INDEX}, self.INDEX)
+        self.assertEqual((l.keys.claude_token("work"), l.keys.github_token(), l.keys.secret("ONE")), (TOKEN, GH_TOKEN, b"v"))
+        self.assertEqual([x[3] for x in self.chain.argv], ["lab-claude", "lab-github", "lab-secret"])
+        self.assertEqual(l.machines.all(), [self.BOX])
+        a = lab.build_parser().parse_args(["agent", "events", "3fa9"])
+        v, sid = l.find_agent(a)
+        self.assertEqual((v["name"], sid), ("a", "3fa9c1d2"))
+        l.remember_nodes(lab.node_memory_path())
+        self.assertEqual(self.runner.last_address, {"pve3": "192.0.2.13"})
+
+    def test_rm_takes_back_what_the_old_version_gave(self):
+        self.assertEqual(self.main("rm", "a", "--force"), 0, self.err)
+        self.assertEqual(self.gh_keys, [])
+        d = lab.Keys().load()
+        self.assertEqual((d["codex"]["one"], d["codex"]["two"], d["secrets"]), ("machine/b0", {"own": "pve1/101"}, {"ONE": {}}))
+
+
 class NoNodesTest(ConfigTest):
     BOX = {"id": "box-id", "name": "box", "type": "machine", "address": "192.0.2.9", "user": "me", "port": 22,
            "host_key": "ssh-ed25519 AAAA", "tags": "", "note": "", "added": []}
@@ -2654,6 +2698,20 @@ class PartKeysTest(Base):
         broken = types.SimpleNamespace(returncode=1, stdout="oops")
         with mock.patch.object(lab.subprocess, "run", return_value=broken), self.assertRaisesRegex(lab.LabError, "sr status"):
             self.setup_keys(self.make([]))
+
+    def test_sr_without_accounts(self):
+        l = self.make([])
+        l.sr_accounts = lambda p: []
+        self.assertEqual(self.setup_keys(l), ["github", "main", "codex"])
+        l.keys.add_claude("work", TOKEN)
+        self.assertEqual(self.setup_keys(l), ["github", "codex"])
+        self.assertIn("claude/work: already set up", self.out.getvalue())
+
+    def test_no_keys(self):
+        self.call(self.make([]), "keys")
+        self.assertIn("run: lab keys setup", self.out.getvalue())
+        self.call(self.make([], provision=[]), "keys")
+        self.assertIn("lab init --provision github,claude,codex", self.out.getvalue())
 
     def test_logins_that_are_off_are_shown_as_unused(self):
         l = self.make([], provision=["claude"])

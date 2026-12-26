@@ -55,8 +55,8 @@ lab provision web                                  # for VMs that exist already
 
 `lab keys setup` offers only the logins that are on. For Claude it goes through the
 accounts `sr` knows on this computer. `sr` tracks names, not tokens, so each account
-needs its own token for VMs. Without `sr` here, it offers one account named `main`.
-Run it again after you add an account.
+needs its own token for VMs. Without `sr` here, or if it knows no accounts, it offers
+one named `main`. Run it again after you add an account.
 
 If you turn a login off later, VMs that have it keep it. To take a login from a VM,
 delete the VM, or change the login at the provider.
