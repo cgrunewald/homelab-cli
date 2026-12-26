@@ -118,7 +118,8 @@ class Base(unittest.TestCase):
         self.gh_keys, self.gh_calls = [], []
 
     def make(self, vms, **settings):
-        cfg = dict(lab.DEFAULTS, nodes=["pve1", "pve2"], vm_user="me", ssh_pubkeys=[self.pub], **settings)
+        cfg = dict(lab.DEFAULTS, **dict(dict(nodes=["pve1", "pve2"], vm_user="me", ssh_pubkeys=[self.pub],
+                                             provision=list(lab.PROVISION)), **settings))
         l = lab.Lab(cfg, runner=FakeRunner(vms))
         self.chain = FakeKeychain()
         l.keys = lab.Keys(os.path.join(self.dir, "keys"), run=self.chain)
@@ -1998,6 +1999,316 @@ class ProvisionTest(Base):
         self.assertEqual(len(ups), 1)
         with self.assertRaises(lab.LabError):
             self.call(l, "upgrade")
+
+
+class PartsTest(Base):
+    """What "provision" in the config turns on, and that the rest leaves no trace."""
+    CASES = ([], ["github"], ["claude"], ["codex"], ["github", "claude", "codex"])
+
+    def ready(self, parts, logins=True, **kw):
+        l = self.make([vm(100, "a", **kw)], provision=parts)
+        if logins:
+            l.keys.add_claude("work", TOKEN)
+            l.keys.add_codex("one", AUTH)
+            l.keys.add_github("me", GH_TOKEN)
+        return l
+
+    def box(self, l):
+        l.machines.save({"id": "b0", "name": "box", "type": "machine", "address": "192.0.2.60", "user": "me",
+                         "port": 22, "host_key": "ssh-ed25519 BOX", "tags": "", "note": "", "added": []})
+        real = l.runner.vm
+
+        def remote(ip, key, command, data=b"", **kw):
+            command = lab.shlex.split(command)[2] if command.startswith("bash -c ") else command
+            out = real(ip, key, command, data, **kw)
+            return (0, "[]", "") if "sr status" in command else out
+        l.runner.vm = remote
+
+    def sent(self, l):
+        """The names of the things a VM was sent."""
+        marks = {"setup": ("ssh-keygen", ), "sr": ("SHA256SUMS",), "gh key": ("cat ~/.ssh/id_ed25519.pub",),
+                 "gh login": ("gh auth login",), "claude": ("sr login claude",), "codex": (".auth.new",),
+                 "skill": (lab.SKILL_INSTALL.splitlines()[1] + "\numask 022\nfor d",), "tidy": (lab.SR_TIDY,)}
+        text = [c + "\n" + d for _, _, c, d in l.runner.vm_calls]
+        return [k for k, m in marks.items() if any(x in t for t in text for x in m)]
+
+    WANT = {"": ["setup"], "github": ["setup", "gh key", "gh login"], "claude": ["setup", "sr", "claude", "skill", "tidy"],
+            "codex": ["setup", "sr", "codex", "skill"],
+            "github,claude,codex": ["setup", "sr", "gh key", "gh login", "claude", "codex", "skill", "tidy"]}
+
+    def test_each_part_sends_only_its_own(self):
+        for name in ("a", "box"):
+            for parts in self.CASES:
+                with self.subTest(name=name, parts=parts):
+                    self.setUp()
+                    l = self.ready(parts)
+                    self.box(l)
+                    self.assertEqual(self.call(l, "provision", name), 0, self.err.getvalue())
+                    self.assertEqual(self.sent(l), self.WANT[",".join(parts)])
+                    self.assertNotIn("warning", self.err.getvalue())
+                    self.assertIn(name + " is ready", self.out.getvalue())
+                    self.assertEqual([a[:2] for a, _ in self.gh_calls], [
+                        ["api", "meta"], ["api", "--paginate"], ["api", "user/keys"]] if "github" in parts else [])
+                    self.assertEqual(bool(self.gh_keys), "github" in parts)
+                    self.assertEqual(bool(l.keys.codex_lease("pve1/100" if name == "a" else "machine/b0")),
+                                     "codex" in parts)
+                    text = "\n".join(c + d for _, _, c, d in l.runner.vm_calls)
+                    for part, secret in (("github", GH_TOKEN), ("claude", TOKEN), ("codex", "r1")):
+                        self.assertEqual(secret in text, part in parts, part)
+                    self.assertNotIn("#:", text)
+
+    def test_a_part_without_a_login_is_incomplete(self):
+        for part, label in (("github", "signing in gh"), ("claude", "adding Claude logins"),
+                            ("codex", "adding a Codex login")):
+            l = self.ready([part], logins=False)
+            self.assertEqual(self.call(l, "provision", "a"), 1)
+            self.assertIn("incomplete: %s." % label, self.err.getvalue())
+        l = self.ready([], logins=False)
+        self.assertEqual(self.call(l, "provision", "a"), 0)
+
+    def test_new_user_gets_a_vm_without_any_login(self):
+        l = self.make([vm(9000, "t", template=1)], provision=[], default_node="pve1")
+        self.assertEqual(self.call(l, "new", "b"), 0, self.err.getvalue())
+        self.assertEqual(self.sent(l), ["setup"])
+        self.assertEqual((self.gh_calls, self.chain.argv), ([], []))
+
+    def test_tools_do_not_need_a_github_login(self):
+        l = self.ready(["github"])
+        l.gh = mock.Mock(side_effect=lab.LabError("gh is not signed in"))
+        self.assertEqual(self.call(l, "provision", "a"), 1)
+        self.assertIn("setup", self.sent(l))
+        self.assertIn("incomplete: installing tools, adding the GitHub key.", self.err.getvalue())
+
+    def test_setup_scripts_do_only_their_parts(self):
+        tools = os.path.join(self.dir, "tools")
+        os.mkdir(tools)
+        for name, does in {"sudo": "", "getent": "exit 1", "timeout": 'shift; exec "$@"', "ssh-keygen": "", "fish": "",
+                           "git": "", "curl": """
+while [ "$1" != -o ]; do case $1 in https*) url=$1;; esac; shift; done
+case $url in *claude*) c=claude;; *) c=codex;; esac
+printf 'printf "#!/bin/sh\\\\n" > ~/.local/bin/%s; chmod 755 ~/.local/bin/%s\\n' $c $c > "$2"
+"""}.items():
+            with open(os.path.join(tools, name), "w") as f:
+                f.write("#!/bin/sh\n" + does + "\n")
+            os.chmod(f.name, 0o755)
+        for name in ("a", "box"):
+            for parts in self.CASES:
+                with self.subTest(name=name, parts=parts):
+                    self.setUp()
+                    l = self.ready(parts)
+                    self.box(l)
+                    self.call(l, "provision", name)
+                    home = os.path.join(self.dir, "home")
+                    os.mkdir(home)
+                    env = {"HOME": home, "PATH": tools + ":/usr/bin:/bin", "SHELL": "/bin/sh"}
+                    script = next(d for _, _, _, d in l.runner.vm_calls if "ssh-keygen" in d)
+                    p = lab.subprocess.run(["bash"], input=script, text=True, env=env, capture_output=True)
+                    self.assertEqual(p.returncode, 0, p.stderr)
+                    there = lambda path: os.path.exists(os.path.join(home, path))
+                    for part in ("claude", "codex"):
+                        self.assertEqual(there(".local/bin/" + part), part in parts)
+                    self.assertEqual(there(".codex"), "codex" in parts)
+                    self.assertEqual(there(".claude.json"), "claude" in parts)
+                    with open(os.path.join(home, ".ssh/known_hosts")) as f:
+                        self.assertEqual(f.read(), "github.com ssh-ed25519 GITHUB\n" if "github" in parts else "")
+                    shells = [".config/lab/shell.sh"] + [".config/fish/conf.d/lab.fish"] * (name == "box")
+                    for shell in shells:
+                        with open(os.path.join(home, shell)) as f:
+                            text = f.read()
+                        for part in ("claude", "codex"):
+                            self.assertEqual("sr %s " % part in text, part in parts, shell)
+                        self.assertIn(".local/bin", text)
+                        self.assertEqual("sr" in lab.re.findall(r"\w+", text), bool({"claude", "codex"} & set(parts)))
+                    p = lab.subprocess.run(["sh", "-eu", os.path.join(home, shells[0])], env=env, capture_output=True)
+                    self.assertEqual((p.returncode, p.stderr), (0, b""))
+
+    def test_every_script_parses(self):
+        for parts in self.CASES:
+            for s in (lab.SETUP_SCRIPT, lab.MACHINE_SETUP, lab.MACHINE_CHECK, lab.SHELL_SETUP, lab.MACHINE_SHELL):
+                for shell in ("bash", "sh"):
+                    p = lab.subprocess.run([shell, "-n"], input=lab.for_parts(s, parts), text=True)
+                    self.assertEqual(p.returncode, 0)
+
+    def test_machine_needs_gh_only_for_github(self):
+        for parts in self.CASES:
+            p = lab.subprocess.run(["/bin/bash"], input=lab.for_parts(lab.MACHINE_CHECK, parts), text=True,
+                                   env={"HOME": self.dir, "PATH": "/nowhere"}, capture_output=True)
+            missing = p.stdout.splitlines()[0]
+            self.assertEqual(missing, "missing=curl tar git gh rsync" if "github" in parts else
+                             "missing=curl tar git rsync")
+
+    def test_skill_goes_only_to_agents_that_are_on(self):
+        for parts, dirs in ((["claude"], [".claude"]), (["codex"], [".codex"]),
+                            (["claude", "codex"], [".claude", ".codex"])):
+            self.setUp()
+            l = self.ready(parts)
+            self.call(l, "provision", "a")
+            script = next(d for _, _, _, d in l.runner.vm_calls if "for d in ~/.c" in d)
+            lab.subprocess.run(["bash"], input=script, text=True, env={"HOME": self.dir, "PATH": "/usr/bin:/bin"})
+            self.assertEqual([d for d in (".claude", ".codex") if os.path.exists(os.path.join(self.dir, d))], dirs)
+
+    def test_skill_claims_no_tailnet_it_did_not_see(self):
+        box = {"type": "machine", "name": "box"}
+        for text in (lab.skill_text(vm(100, "a"), "a.lan"), lab.skill_text(box, "192.0.2.60")):
+            self.assertNotIn("tailnet", text)
+            self.assertNotIn("@", lab.re.sub(r"\S+@\S+\.\w+", "", text))
+        self.assertIn("home network or tailnet", lab.skill_text(box, "box.x.ts.net", tailnet=True))
+
+    def test_router_that_does_not_know_the_name(self):
+        l = self.ready(["claude"])
+        real = l.runner.vm
+        l.runner.vm = lambda ip, key, command, data=b"", **kw: (1, "", "long\nstory") if lab.REGISTER_NAME.encode() in data \
+            else real(ip, key, command, data, **kw)
+        self.assertEqual(self.call(l, "provision", "a"), 0)
+        said = [x for x in self.err.getvalue().splitlines() if "does not know" in x]
+        self.assertEqual(said, ["a: the router does not know a.lan; use the address 192.0.2.50 instead"])
+        self.assertNotIn("incomplete", self.err.getvalue())
+        self.assertNotIn("story", self.err.getvalue())
+        self.assertEqual(self.out.getvalue(), "a is ready at 192.0.2.50: lab ssh a\n")
+        skill = next(d for _, _, _, d in l.runner.vm_calls if lab.SKILL_MARK in d)
+        self.assertIn("http://192.0.2.50:3000", skill)
+        self.assertNotIn("a.lan", skill)
+
+    def test_ready_message(self):
+        l = self.ready([])
+        self.call(l, "provision", "a")
+        self.assertEqual(self.out.getvalue(), "a is ready: lab ssh a\n")
+
+    def test_options_for_a_part_that_is_off(self):
+        l = self.ready(["github", "claude"])
+        for argv in (("provision", "a", "--codex", "own"), ("new", "b", "--codex", "shared")):
+            with self.assertRaisesRegex(lab.LabError, "lab init --provision github,claude,codex"):
+                self.call(l, *argv)
+        l.cfg["provision"] = []
+        with self.assertRaisesRegex(lab.LabError, "sr is only for"):
+            self.call(l, "provision", "a", "--sr-from", "/src")
+        self.assertEqual((l.runner.calls, l.runner.vm_calls), ([], []))
+
+    def test_turning_an_agent_off_keeps_its_shell_function(self):
+        l = self.ready(["claude"])
+        old = lab.for_parts(lab.SHELL_SETUP, ["codex"])
+        real = l.runner.vm
+        l.runner.vm = lambda ip, key, command, data=b"", **kw: (
+            real(ip, key, command, data, **kw) and 0, old, "") if command.startswith("cat ~/.config/lab/shell.sh") \
+            else real(ip, key, command, data, **kw)
+        self.call(l, "provision", "a")
+        script = next(d for _, _, _, d in l.runner.vm_calls if "ssh-keygen" in d)
+        self.assertIn('sr claude "$@"', script)
+        self.assertIn('sr codex "$@"', script)
+        self.assertNotIn("codex/install.sh", script)
+        self.call(l, "desktop", "setup", "a")  # writes what is there, not what is on
+        self.assertIn('sr codex "$@"', l.runner.vm_calls[-1][3])
+        self.assertNotIn('sr claude "$@"', l.runner.vm_calls[-1][3])
+
+    def test_upgrade(self):
+        l = self.ready([], tags="lab-managed")
+        self.assertEqual(self.call(l, "upgrade", "--all"), 0)
+        self.assertIn("nothing to upgrade", self.out.getvalue())
+        self.assertNotIn("sr", self.sent(l))
+        l.runner.vm_calls.clear()
+        real = l.runner.vm
+        l.runner.vm = lambda ip, key, command, data=b"", **kw: (0, "/x/sr\n", "") if "command -v sr" in command \
+            else real(ip, key, command, data, **kw)
+        self.call(l, "upgrade", "a")  # set up earlier
+        self.assertIn("sr", self.sent(l))
+        self.assertTrue(l.runner.vm_calls[-1][2].endswith("sr upgrade"))
+
+    def test_rm_without_github_never_calls_gh(self):
+        l = self.ready([], logins=False, tags="lab-managed")
+        self.box(l)
+        self.call(l, "provision", "a")
+        self.call(l, "provision", "box")
+        self.call(l, "rm", "a", "--force")
+        self.assertNotIn("warning", self.err.getvalue())
+        self.call(l, "machine", "rm", "box", "--force")
+        self.assertNotIn("warning", self.err.getvalue())
+        self.assertEqual(self.gh_calls, [])
+
+    def test_rm_cleans_up_a_part_that_is_off_now(self):
+        l = self.make([vm(100, "a", tags="lab-managed")])  # no saved GitHub login, only this computer's gh
+        l.keys.add_claude("work", TOKEN)
+        l.keys.add_codex("one", AUTH)
+        self.box(l)
+        for name, argv in (("a", ("rm",)), ("box", ("machine", "rm"))):
+            l.cfg["provision"] = list(lab.PROVISION)
+            self.call(l, "provision", name)
+            self.assertEqual(len(self.gh_keys), 1)
+            l.cfg["provision"] = []
+            self.call(l, *argv, name, "--force")
+            self.assertEqual((self.gh_keys, l.keys.load()["codex"], l.keys.load()["github_keys"]), ([], {"one": None}, []))
+        self.assertTrue(any("sr remove claude work" in c for _, _, c, _ in l.runner.vm_calls))
+
+    def test_rm_of_a_vm_set_up_before_lab_took_notes(self):
+        for parts, login, tags, want in ((["github"], False, "lab-managed", True), ([], True, "lab-managed", True),
+                                         ([], False, "lab-managed", False), (["github"], True, "", False)):
+            self.setUp()
+            l = self.ready(parts, logins=False, tags=tags)
+            if login:
+                l.keys.add_github("me", GH_TOKEN)
+            self.gh_keys.append({"id": 7, "title": "lab/pve1/100/a", "key": "k"})
+            self.call(l, "rm", "a", "--force")
+            self.assertEqual(self.gh_keys == [], want, (parts, login, tags))
+
+    def test_agent_start_says_how_to_get_the_agent(self):
+        l = self.ready(["codex"])
+        seen = []
+        l.agent_run = lambda v, script, what="", **env: seen.append((script, env)) or "/home/me\n"
+        for cmd in (None, ["claude"]):
+            a = lab.build_parser().parse_args(["agent", "start", "a", "hi"])
+            a.cmd = cmd
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                l.cmd_agent(a)
+        self.assertEqual([e["AGENT"] for _, e in seen], ["codex", "claude"])  # the default is one that is on
+        said = []
+        for script, env in seen:
+            p = lab.subprocess.run(["/bin/bash"], input=lab.script_with(script, **env), text=True, capture_output=True,
+                                   env={"HOME": self.dir, "PATH": "/nowhere"})
+            self.assertEqual(p.returncode, 1)
+            said.append(p.stderr)
+        self.assertEqual(said, ["sr is not installed here; run: lab provision a\n",
+                                "sr is not installed here; run: lab provision a, after: lab init --provision claude,codex\n"])
+
+
+class PartKeysTest(Base):
+    def setup_keys(self, l, answers=()):
+        added, asked = [], []
+        l.add_claude = added.append
+        l.add_github = lambda: added.append("github")
+        l.add_codex = lambda name=None: added.append("codex")
+        with mock.patch("builtins.input", lambda q: asked.append(q) or "y"):
+            self.call(l, "keys", "setup")
+        return added
+
+    def test_offers_only_what_is_on(self):
+        for parts, want in ((["github"], ["github"]), (["claude"], ["main"]), (["codex"], ["codex"])):
+            l = self.make([], provision=parts)
+            l.sr_accounts = lambda p: ["default"]
+            self.assertEqual(self.setup_keys(l), want)
+
+    def test_nothing_on(self):
+        with self.assertRaisesRegex(lab.LabError, "lab init --provision"):
+            self.setup_keys(self.make([], provision=[]))
+
+    def test_without_sr_here(self):
+        with mock.patch.object(lab.subprocess, "run", side_effect=FileNotFoundError):
+            self.assertEqual(self.setup_keys(self.make([])), ["github", "main", "codex"])
+            l = self.make([], provision=["claude"])
+            with self.assertRaisesRegex(lab.LabError, "claude is not installed on this computer"):
+                self.call(l, "keys", "add", "claude", "main")
+        broken = types.SimpleNamespace(returncode=1, stdout="oops")
+        with mock.patch.object(lab.subprocess, "run", return_value=broken), self.assertRaisesRegex(lab.LabError, "sr status"):
+            self.setup_keys(self.make([]))
+
+    def test_logins_that_are_off_are_shown_as_unused(self):
+        l = self.make([], provision=["claude"])
+        l.keys.add_claude("work", TOKEN)
+        l.keys.add_github("me", GH_TOKEN)
+        self.call(l, "keys")
+        self.assertRegex(self.out.getvalue(), r"github +me +no new VMs \(off\)")
+        self.assertRegex(self.out.getvalue(), r"claude +work +every VM")
+        l.add_codex = lambda name=None: None
+        self.call(l, "keys", "add", "codex")
+        self.assertIn("lab init --provision claude,codex", self.err.getvalue())
 
 
 if __name__ == "__main__":

@@ -80,6 +80,7 @@ DEFAULTS = {
     "secret_store": "auto",
 }
 PROVISION = ("github", "claude", "codex")
+AGENTS = ("claude", "codex")
 SECRET_STORES = ("auto", "keychain", "secret-tool", "file")
 
 IMAGE_TAG = "lab-image"      # templates made by "lab image build"
@@ -92,6 +93,10 @@ SNAP_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*$")
 
 class LabError(Exception):
     """User-facing error; printed without a traceback."""
+
+
+class NotInstalled(LabError):
+    pass
 
 
 def eprint(*a, **kw):
@@ -1209,11 +1214,24 @@ echo "disk_kb=$(df -Pk "$HOME" | awk 'NR==2 {print $2}')"
 echo "uptime=$(cut -d. -f1 /proc/uptime)"
 '''
 
+PART_LINE = re.compile(r"^(.*?) *#:(!?)(\w+)\n", re.M)
+
+
+def for_parts(script, parts):
+    """A script without the lines for logins that are off. A line ending in "#:claude"
+    is only for claude, and one ending in "#:!claude" only for when that is off."""
+    agents = [p for p in AGENTS if p in parts]
+    on = list(parts) + ["agents"] * bool(agents)
+    script = PART_LINE.sub(lambda m: m.group(1) + "\n" if (m.group(3) in on) != bool(m.group(2)) else "", script)
+    return script.replace("claude codex", " ".join(agents))
+
+
 # Everything goes in the home directory; nothing here uses sudo.
 MACHINE_CHECK = r'''
 export PATH="$HOME/.local/bin:$PATH"
 missing=
-for c in curl tar git gh rsync; do command -v $c >/dev/null || missing="$missing $c"; done
+for c in curl tar git gh rsync; do command -v $c >/dev/null || missing="$missing $c"; done #:github
+for c in curl tar git rsync; do command -v $c >/dev/null || missing="$missing $c"; done #:!github
 echo "missing=${missing# }"
 pkgs=$missing
 if command -v pacman >/dev/null; then how="sudo pacman -S --needed"; pkgs=$(echo "$pkgs" | sed 's/ gh/ github-cli/')
@@ -1223,20 +1241,22 @@ elif command -v zypper >/dev/null; then how="sudo zypper install"
 elif command -v apk >/dev/null; then how="sudo apk add"; pkgs=$(echo "$pkgs" | sed 's/ gh/ github-cli/')
 else how="install:"; fi
 echo "install=$how$pkgs"
-if command -v gh >/dev/null && gh auth status -h github.com >/dev/null 2>&1; then echo gh_login=yes; fi
+if command -v gh >/dev/null && gh auth status -h github.com >/dev/null 2>&1; then echo gh_login=yes; fi #:github
 '''
 
-MACHINE_SHELL = r'''# Written by "lab provision". Use "command claude" to bypass sr.
+MACHINE_SHELL = r'''# Written by "lab provision". Use "command claude" to bypass sr. #:claude
+# Written by "lab provision". #:!claude
 case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) export PATH="$HOME/.local/bin:$PATH";; esac
-unalias claude codex 2>/dev/null || true
-claude() { sr claude "$@"; }
-codex() { sr codex "$@"; }
+unalias claude codex 2>/dev/null || true #:agents
+claude() { sr claude "$@"; } #:claude
+codex() { sr codex "$@"; } #:codex
 '''
 
-MACHINE_FISH = r'''# Written by "lab provision". Use "command claude" to bypass sr.
+MACHINE_FISH = r'''# Written by "lab provision". Use "command claude" to bypass sr. #:claude
+# Written by "lab provision". #:!claude
 contains $HOME/.local/bin $PATH; or set -gx PATH $HOME/.local/bin $PATH
-function claude; sr claude $argv; end
-function codex; sr codex $argv; end
+function claude; sr claude $argv; end #:claude
+function codex; sr codex $argv; end #:codex
 '''
 
 MACHINE_SETUP = r'''
@@ -1245,7 +1265,7 @@ export PATH="$HOME/.local/bin:$PATH"
 umask 022
 mkdir -p ~/.local/bin ~/.config/lab
 [ -d ~/.ssh ] || install -d -m 700 ~/.ssh
-[ -d ~/.codex ] || install -d -m 700 ~/.codex
+[ -d ~/.codex ] || install -d -m 700 ~/.codex #:codex
 [ -e ~/.ssh/id_ed25519 ] || ssh-keygen -q -t ed25519 -N '' -C "$(uname -n)" -f ~/.ssh/id_ed25519
 printf '%s' "$SHELL_SETUP" > ~/.config/lab/shell.sh
 line='[ ! -r ~/.config/lab/shell.sh ] || . ~/.config/lab/shell.sh'
@@ -1264,7 +1284,7 @@ if command -v git >/dev/null; then
   [ -z "$GIT_NAME" ] || git config --global user.name >/dev/null || git config --global user.name "$GIT_NAME"
   [ -z "$GIT_EMAIL" ] || git config --global user.email >/dev/null || git config --global user.email "$GIT_EMAIL"
 fi
-[ -e ~/.claude.json ] || (umask 077; echo '{"hasCompletedOnboarding":true}' > ~/.claude.json)
+[ -e ~/.claude.json ] || (umask 077; echo '{"hasCompletedOnboarding":true}' > ~/.claude.json) #:claude
 # A tool may be on the PATH of the login shell only.
 # Only a path counts: "claude" may also be an alias, or the function above.
 have() {
@@ -1272,13 +1292,13 @@ have() {
   timeout 10 "${SHELL:-sh}" -lic "command -v $1" </dev/null 2>/dev/null | grep -q "^/.*/$1\$"
 }
 t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
-if ! have claude; then
-  curl -fsSL https://claude.ai/install.sh -o "$t/claude.sh"; bash "$t/claude.sh"
-fi
-if ! have codex; then
-  curl -fsSL https://chatgpt.com/codex/install.sh -o "$t/codex.sh"; CODEX_NON_INTERACTIVE=1 sh "$t/codex.sh"
-fi
-for c in claude codex; do have $c || { echo "$c did not install" >&2; exit 1; }; done
+if ! have claude; then #:claude
+  curl -fsSL https://claude.ai/install.sh -o "$t/claude.sh"; bash "$t/claude.sh" #:claude
+fi #:claude
+if ! have codex; then #:codex
+  curl -fsSL https://chatgpt.com/codex/install.sh -o "$t/codex.sh"; CODEX_NON_INTERACTIVE=1 sh "$t/codex.sh" #:codex
+fi #:codex
+for c in claude codex; do have $c || { echo "$c did not install" >&2; exit 1; }; done #:agents
 '''
 
 # Undo the shell setup. Writing through "cat" keeps symlinked dotfiles.
@@ -1343,7 +1363,8 @@ class Keys:
             d = {}
         return {"claude": list(d.get("claude", [])), "codex": dict(d.get("codex", {})),
                 "secrets": dict(d.get("secrets", {})),
-                "github": d.get("github")}  # the login name, once signed in
+                "github": d.get("github"),  # the login name, once signed in
+                "github_keys": list(d.get("github_keys", []))}  # VMs and machines whose SSH key was added to GitHub
 
     def save(self, d):
         write_private(self.index, json.dumps(d, indent=2) + "\n")
@@ -1402,6 +1423,12 @@ class Keys:
         d = self.load()
         d["github"] = None
         self.save(d)
+
+    def note_github_key(self, who, there):
+        d = self.load()
+        if (who in d["github_keys"]) != there:
+            d["github_keys"] = sorted(set(d["github_keys"]) ^ {who})
+            self.save(d)
 
     def add_codex(self, name, text):
         check_codex_login(text)
@@ -1571,11 +1598,12 @@ def gh(argv, data=None):
 # Loaded by interactive shells on the VM and by "lab ssh <vm> -- cmd".
 # Functions, not scripts on PATH: sr starts the real programs by name.
 SHELL_FILE = "~/.config/lab/shell.sh"
-SHELL_SETUP = r'''# Written by "lab provision". Use "command claude" to bypass sr.
+SHELL_SETUP = r'''# Written by "lab provision". Use "command claude" to bypass sr. #:claude
+# Written by "lab provision". #:!claude
 case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) export PATH="$HOME/.local/bin:$PATH";; esac
-unalias claude codex 2>/dev/null || true
-claude() { sr claude "$@"; }
-codex() { sr codex "$@"; }
+unalias claude codex 2>/dev/null || true #:agents
+claude() { sr claude "$@"; } #:claude
+codex() { sr codex "$@"; } #:codex
 # With "lab desktop", programs started over SSH open there.
 if [ -z "${DISPLAY:-}" ] && [ -S /tmp/.X11-unix/X1 ]; then export DISPLAY=:1; fi
 '''
@@ -1595,8 +1623,7 @@ description: This computer is @WHAT@, and the user works from other devices. Rea
 
 # Working on @NAME@
 
-You are on @WHAT@. The user is on another device, on the home network or the
-tailnet, so `localhost` links do not work for them.
+You are on @WHAT@. The user is on another device, on the home network@ORTAILNET@, so `localhost` links do not work for them.
 
 @RULES@
 
@@ -1632,7 +1659,7 @@ Vite, `allowedDevOrigins` in Next.js, `ALLOWED_HOSTS` in Django.
 
 ## Keep it private
 
-- Anyone on the home network or tailnet can open what listens on `0.0.0.0`. Add a
+- Anyone on the home network@OR@ can open what listens on `0.0.0.0`. Add a
   login to anything sensitive or able to run commands.
 - Keep databases and other internal services on `127.0.0.1`. Docker's `-p` opens a
   port to everyone; use `-p 127.0.0.1:5432:5432` for those.
@@ -1688,9 +1715,9 @@ published with `tailscale serve status`, and undo it with
 
 
 def skill_text(v, host, tailnet=False):
-    parts = dict(SKILL_MACHINE if is_machine(v) else SKILL_VM)
+    parts = dict(SKILL_MACHINE if is_machine(v) else SKILL_VM, ORTAILNET="", OR="")
     if tailnet:
-        parts["ACCESS"] += SKILL_TAILNET
+        parts.update(ACCESS=parts["ACCESS"] + SKILL_TAILNET, ORTAILNET=" or the\ntailnet", OR=" or tailnet")
     text = SKILL_TEXT
     for k, x in dict(parts, MARK=SKILL_MARK, HOST=host, WHAT="'%s', %s" % (
             v["name"], "the user's Linux machine" if is_machine(v) else "a virtual machine in the user's homelab"),
@@ -1743,7 +1770,8 @@ SETUP_SCRIPT = VM_PATH + r'''
 set -eu
 umask 022
 mkdir -p ~/.local/bin
-install -d -m 700 ~/.ssh ~/.codex
+install -d -m 700 ~/.ssh ~/.codex #:codex
+install -d -m 700 ~/.ssh #:!codex
 if getent group docker >/dev/null; then sudo usermod -aG docker "$(id -un)"; fi
 sudo loginctl enable-linger "$(id -un)"  # user services run without a login
 [ -e ~/.ssh/id_ed25519 ] || ssh-keygen -q -t ed25519 -N '' -C "$(hostname)" -f ~/.ssh/id_ed25519
@@ -1758,15 +1786,15 @@ printf '%s\n' "$GITHUB_HOSTS" | while IFS= read -r l; do
 done
 [ -z "$GIT_NAME" ] || git config --global user.name "$GIT_NAME"
 [ -z "$GIT_EMAIL" ] || git config --global user.email "$GIT_EMAIL"
-# Skips Claude's first-run sign-in screens.
-[ -e ~/.claude.json ] || (umask 077; echo '{"hasCompletedOnboarding":true}' > ~/.claude.json)
+# Skips Claude's first-run sign-in screens. #:claude
+[ -e ~/.claude.json ] || (umask 077; echo '{"hasCompletedOnboarding":true}' > ~/.claude.json) #:claude
 t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
-if ! command -v claude >/dev/null; then
-  curl -fsSL https://claude.ai/install.sh -o "$t/claude.sh"; bash "$t/claude.sh"
-fi
-if ! command -v codex >/dev/null; then
-  curl -fsSL https://chatgpt.com/codex/install.sh -o "$t/codex.sh"; CODEX_NON_INTERACTIVE=1 sh "$t/codex.sh"
-fi
+if ! command -v claude >/dev/null; then #:claude
+  curl -fsSL https://claude.ai/install.sh -o "$t/claude.sh"; bash "$t/claude.sh" #:claude
+fi #:claude
+if ! command -v codex >/dev/null; then #:codex
+  curl -fsSL https://chatgpt.com/codex/install.sh -o "$t/codex.sh"; CODEX_NON_INTERACTIVE=1 sh "$t/codex.sh" #:codex
+fi #:codex
 '''
 
 SR_RELEASE_SCRIPT = VM_PATH + r'''
@@ -2304,6 +2332,13 @@ def append_line(path, text):
         f.write(("" if not old or old.endswith("\n") else "\n") + text + "\n")
 
 
+def on_this_computer(argv, **kw):
+    try:
+        return subprocess.run(argv, **kw)
+    except FileNotFoundError:
+        raise NotInstalled("%s is not installed on this computer" % argv[0])
+
+
 def script_with(script, **env):
     head = "".join("%s=%s\n" % (k, shlex.quote(str(v))) for k, v in env.items())
     return head + script
@@ -2418,6 +2453,22 @@ class Lab:
     def need_nodes(self):
         if not self.cfg["nodes"]:
             raise LabError(NO_NODES)
+
+    def agents(self):
+        """The agents whose logins are on."""
+        return [p for p in AGENTS if p in self.cfg["provision"]]
+
+    def turn_on(self, *parts):
+        """The command that turns logins on, and keeps the others that are."""
+        return "lab init --provision " + ",".join(p for p in PROVISION if p in self.cfg["provision"] or p in parts)
+
+    def check_parts(self, a):
+        """Refuse options for something that is off."""
+        if a.codex and "codex" not in self.cfg["provision"]:
+            raise LabError("--codex: Codex logins for VMs are off; to turn them on: " + self.turn_on("codex"))
+        if a.sr_from and not self.agents():
+            raise LabError("--sr-from: sr is only for Claude and Codex, which are off; to turn one on: "
+                           + self.turn_on("claude"))
 
     def on(self, v, ip, key, command, data=b"", **kw):
         """Run a command on a VM or machine at a known place."""
@@ -2865,6 +2916,7 @@ class Lab:
             raise LabError("--desktop cannot be used with --no-start or --no-provision")
         if not NAME_RE.match(a.name):
             raise LabError("invalid VM name '%s' (letters, digits, . _ - ; must start alphanumeric)" % a.name)
+        self.check_parts(a)
         with self.one_at_a_time():
             made = self.create(a)
         if a.no_start:
@@ -3388,8 +3440,9 @@ class Lab:
     def cmd_keys(self, a):
         if a.action == "ls":
             d = self.keys.load()
-            rows = [["github", d["github"], "every VM"]] if d["github"] else []
-            rows += [["claude", n, "every VM"] for n in d["claude"]]
+            used = {p: "every VM" if p in self.cfg["provision"] else "no new VMs (off)" for p in PROVISION}
+            rows = [["github", d["github"], used["github"]]] if d["github"] else []
+            rows += [["claude", n, used["claude"]] for n in d["claude"]]
             rows += [["codex", n, {None: "free", "stale": "needs: lab keys add codex " + n}.get(
                 None if u is None else str(u), ", ".join(codex_users(u)) + (" (own)" if isinstance(u, dict) else ""))]
                      for n, u in sorted(d["codex"].items())]
@@ -3398,6 +3451,9 @@ class Lab:
             return 0
         if a.action == "setup":
             return self.setup_keys()
+        if a.action == "add" and a.provider and a.provider not in self.cfg["provision"]:
+            eprint("lab: note: %s is off, so VMs will not get this login; to turn it on: %s" % (
+                a.provider, self.turn_on(a.provider)))
         if a.provider == "github":
             if a.action == "add":
                 self.add_github()
@@ -3421,22 +3477,32 @@ class Lab:
     def sr_accounts(self, provider):
         """Account names sr knows on this Mac. It tracks names, not tokens."""
         try:
-            p = subprocess.run(["sr", "status", "--cached", "--json"], text=True, stdout=subprocess.PIPE)
+            p = on_this_computer(["sr", "status", "--cached", "--json"], text=True, stdout=subprocess.PIPE)
             rows = json.loads(p.stdout) or []
         except (OSError, ValueError):
             raise LabError("could not list accounts with 'sr status'; is sr installed?")
         return [r["account"] for r in rows if r["provider"] == provider]
 
     def setup_keys(self):
-        """Offer a VM login for every Claude account in sr, plus a Codex one."""
+        """Offer a VM login for each part that is on: every Claude account in sr, and one Codex login."""
         def ask(q):
             return input(q + " [Y/n] ").strip().lower() in ("", "y", "yes")
-        have = self.keys.load()
-        if have["github"]:
-            print("github/%s: already set up" % have["github"])
-        elif ask("Set up a GitHub login for gh on VMs?"):
-            self.add_github()
-        for name in self.sr_accounts("claude"):
+
+        def accounts(provider):
+            try:
+                return self.sr_accounts(provider)
+            except NotInstalled:
+                return ["main"]
+        have, on = self.keys.load(), self.cfg["provision"]
+        if not on:
+            raise LabError("VMs get no logins, because all are off; turn on the ones you want, such as: "
+                           + self.turn_on(*PROVISION))
+        if "github" in on:
+            if have["github"]:
+                print("github/%s: already set up" % have["github"])
+            elif ask("Set up a GitHub login for gh on VMs?"):
+                self.add_github()
+        for name in accounts("claude") if "claude" in on else []:
             # On a VM, sr reserves "default" for the CLI's own login.
             key = "main" if name == "default" else name
             if key in have["claude"]:
@@ -3444,12 +3510,14 @@ class Lab:
             elif ask("Set up Claude account '%s' for VMs%s?" % (
                     name, " (as 'main')" if key != name else "")):
                 self.add_claude(key)
+        if "codex" not in on:
+            return 0
         logins = have["codex"].values()
         if self.cfg["share_codex"] and any(u != "stale" and not isinstance(u, dict) for u in logins):
             print("codex: already set up")
         elif None in logins:
             print("codex: a login is free for the next VM")
-        elif self.sr_accounts("codex") and ask("Add a Codex login for %s?" % (
+        elif accounts("codex") and ask("Add a Codex login for %s?" % (
                 "VMs" if self.cfg["share_codex"] else "one more VM")):
             self.add_codex()
         return 0
@@ -3461,14 +3529,14 @@ class Lab:
             with tempfile.TemporaryDirectory(prefix="lab-gh-") as d:
                 # A file in d, so this Mac's own login in the Keychain is untouched.
                 env["GH_CONFIG_DIR"] = d
-                if subprocess.run(["gh", "auth", "login", "-h", "github.com", "-p", "ssh", "--web",
+                if on_this_computer(["gh", "auth", "login", "-h", "github.com", "-p", "ssh", "--web",
                                    "--skip-ssh-key", "--insecure-storage"], env=env).returncode != 0:
                     raise LabError("gh auth login did not finish")
                 token = subprocess.run(["gh", "auth", "token", "-h", "github.com"], env=env, text=True,
                                        stdout=subprocess.PIPE).stdout.strip()
         else:
             token = sys.stdin.read().strip()  # such as a fine-grained token
-        p = subprocess.run(["gh", "api", "user", "--jq", ".login"], env=dict(env, GH_TOKEN=token), text=True,
+        p = on_this_computer(["gh", "api", "user", "--jq", ".login"], env=dict(env, GH_TOKEN=token), text=True,
                            stdout=subprocess.PIPE)
         if p.returncode != 0 or not p.stdout.strip():
             raise LabError("GitHub did not accept the token")
@@ -3482,7 +3550,7 @@ class Lab:
     def add_claude(self, name):
         eprint("Approve in the browser, signed in to the Claude account you want as '%s'." % name)
         env = {k: v for k, v in os.environ.items() if not k.startswith(("ANTHROPIC_", "CLAUDE_CODE_"))}
-        if subprocess.run(["claude", "setup-token"], env=env).returncode != 0:
+        if on_this_computer(["claude", "setup-token"], env=env).returncode != 0:
             raise LabError("claude setup-token did not finish")
         token = getpass.getpass("Paste the token shown above (input is hidden): ")
         self.keys.add_claude(name, "".join(token.split()))
@@ -3497,7 +3565,7 @@ class Lab:
         with tempfile.TemporaryDirectory(prefix="lab-codex-") as d:
             env = dict(os.environ, CODEX_HOME=d)
             env.pop("OPENAI_API_KEY", None)
-            p = subprocess.run(["codex", "login", "-c", 'cli_auth_credentials_store="file"',
+            p = on_this_computer(["codex", "login", "-c", 'cli_auth_credentials_store="file"',
                                 "--device-auth"], env=env)
             path = os.path.join(d, "auth.json")
             if p.returncode != 0 or not os.path.exists(path):
@@ -3649,7 +3717,9 @@ class Lab:
         pub = " ".join(run("reading the SSH key", "cat ~/.ssh/id_ed25519.pub").split()[:2])
         prefix = "lab/%s/" % ident(v)
         present = False
-        for k in json.loads(self.gh(["api", "--paginate", "user/keys"]) or "[]"):
+        listed = self.gh(["api", "--paginate", "user/keys"])
+        self.keys.note_github_key(ident(v), True)  # first, so that "rm" cleans up even after a failure
+        for k in json.loads(listed or "[]"):
             if k["key"] == pub:
                 present = True
             elif k["title"].startswith(prefix):  # left by an earlier VM with this ID
@@ -3667,13 +3737,31 @@ class Lab:
                 todo.append(label)
         return step
 
-    def setup_values(self):
-        """GitHub's host keys and this Mac's git identity."""
+    def run_setup(self, run, script, **shells):
+        """Install the tools, with GitHub's host keys and this Mac's git identity."""
         def git(key):
             p = subprocess.run(["git", "config", "--global", key], stdout=subprocess.PIPE, text=True)
             return p.stdout.strip()
-        hosts = "\n".join("github.com " + k for k in json.loads(self.gh(["api", "meta"]))["ssh_keys"])
-        return dict(GITHUB_HOSTS=hosts, GIT_NAME=git("user.name"), GIT_EMAIL=git("user.email"))
+        parts, hosts, failed = self.cfg["provision"], "", None
+        if "github" in parts:
+            try:
+                hosts = "\n".join("github.com " + k for k in json.loads(self.gh(["api", "meta"]))["ssh_keys"])
+            except LabError as e:  # the tools do not need it
+                failed = e
+        agents = self.shell_agents(run, self.agents())
+        shells = {k: for_parts(text, agents) for k, text in shells.items()}
+        run("setup", "bash -s", script_with(for_parts(script, parts), **shells, GITHUB_HOSTS=hosts,
+                                            GIT_NAME=git("user.name"), GIT_EMAIL=git("user.email")), stream=True)
+        if failed:
+            raise failed
+
+    def shell_agents(self, run, new=()):
+        """The agents that a VM's shell setup should start through sr: new ones, and
+        those it has. One that was turned off since keeps working there."""
+        if len(self.agents()) == len(AGENTS):
+            return AGENTS
+        have = run("reading the shell setup", "cat %s 2>/dev/null || true" % SHELL_FILE)
+        return [p for p in AGENTS if p in new or "\n%s() {" % p in have]
 
     def give_codex(self, v, run, want=None):
         """want: "own" or "shared" to change what it has, None to keep that."""
@@ -3744,29 +3832,31 @@ class Lab:
         """The name the router's DNS should know a VM by, or None without a domain."""
         return "%s.%s" % (v["name"].split(".")[0].lower(), self.cfg["domain"]) if self.cfg["domain"] else None
 
-    def give_skill(self, v, run):
-        host, tailnet = self.dns_name(v) or run.address, False
+    def give_skill(self, v, run, host=None):
+        tailnet = False
         if is_machine(v):
             name = run("tailnet name", "bash -s", VM_PATH + TAILNET_NAME).strip()
             host, tailnet = name or v["address"], bool(name)
-        said = run("agent skill", "bash -s", script_with(SKILL_INSTALL, MARK=SKILL_MARK,
+        dirs = " ".join(d for d in SKILL_DIRS.split() if any(d.startswith("~/.%s/" % p) for p in self.agents()))
+        said = run("agent skill", "bash -s", script_with(SKILL_INSTALL.replace(SKILL_DIRS, dirs), MARK=SKILL_MARK,
                                                          SKILL=skill_text(v, host, tailnet))).strip()
         if said:
             eprint("%s: %s" % (v["name"], said))
 
-    def finish_provision(self, name, todo):
+    def finish_provision(self, name, todo, address=None):
         if todo:
             eprint("%s is up but incomplete: %s. Fix the warnings above, then run: lab provision %s" % (
                 name, ", ".join(todo), name))
             return 1
-        print("%s is ready: lab ssh %s" % (name, name))
+        print("%s is ready%s: lab ssh %s" % (name, " at " + address if address else "", name))
         return 0
 
     def provision_machine(self, m, sr_from=None, codex=None):
         """Like provision, but keeps what is already there and needs no sudo."""
-        run, name, todo = self.connect(m), m["name"], []
+        run, name, todo, parts = self.connect(m), m["name"], [], self.cfg["provision"]
         step = self.stepper(name, todo)
-        has = dict(x.split("=", 1) for x in run("checking tools", "bash -s", MACHINE_CHECK).splitlines() if "=" in x)
+        tools = run("checking tools", "bash -s", for_parts(MACHINE_CHECK, parts))
+        has = dict(x.split("=", 1) for x in tools.splitlines() if "=" in x)
         missing = has.get("missing", "").split()
         if missing:
             eprint("lab: warning: %s is missing %s; on that machine run: %s" % (
@@ -3807,29 +3897,31 @@ class Lab:
         if MANAGED_TAG not in vm_tags(m):  # first, so that "machine rm" cleans up even after a failure
             m["tags"] = ";".join(sorted(vm_tags(m) + [MANAGED_TAG]))
             self.machines.save(m)
-        step("installing tools", lambda: run("setup", "bash -s", script_with(
-            MACHINE_SETUP, SHELL_SETUP=MACHINE_SHELL, FISH_SETUP=MACHINE_FISH, **self.setup_values()), stream=True))
-        step("installing sr", lambda: self.install_sr(run, sr_from))
-        step("adding the GitHub key", lambda: self.github_key(m, run))
-        step("signing in gh", gh_login)
-        step("adding Claude logins", claude)
-        step("adding a Codex login", lambda: self.give_codex(m, run, codex))
+        step("installing tools", lambda: self.run_setup(
+            run, MACHINE_SETUP, SHELL_SETUP=MACHINE_SHELL, FISH_SETUP=MACHINE_FISH))
+        if self.agents():
+            step("installing sr", lambda: self.install_sr(run, sr_from))
+        if "github" in parts:
+            step("adding the GitHub key", lambda: self.github_key(m, run))
+            step("signing in gh", gh_login)
+        if "claude" in parts:
+            step("adding Claude logins", claude)
+        if "codex" in parts:
+            step("adding a Codex login", lambda: self.give_codex(m, run, codex))
         if self.keys.granted(m["id"]):
             step("sending secrets", lambda: self.push_secrets(m, run=run))
-        step("teaching the agents about this machine", lambda: self.give_skill(m, run))
-        step("checking sr accounts", lambda: run("sr", "bash -s", SR_TIDY))
+        if self.agents():
+            step("teaching the agents about this machine", lambda: self.give_skill(m, run))
+        if "claude" in parts:
+            step("checking sr accounts", lambda: run("sr", "bash -s", SR_TIDY))
         return self.finish_provision(name, todo)
 
     def provision(self, v, sr_from=None, codex=None):
         if is_machine(v):
             return self.provision_machine(v, sr_from, codex)
         run = self.connect(v)
-        name, todo = v["name"], []
+        name, todo, parts = v["name"], [], self.cfg["provision"]
         step = self.stepper(name, todo)
-
-        def tools():
-            run("setup", "bash -s", script_with(SETUP_SCRIPT, SHELL_SETUP=SHELL_SETUP, **self.setup_values()),
-                stream=True)
 
         def claude():
             names = self.keys.load()["claude"]
@@ -3839,23 +3931,36 @@ class Lab:
                 run("Claude login", VM_PATH + "sr login claude %s --token" % shlex.quote(n),
                     self.keys.claude_token(n))
 
-        step("installing tools", tools)
-        step("installing sr", lambda: self.install_sr(run, sr_from))
-        step("adding the GitHub key", lambda: self.github_key(v, run))
-        step("signing in gh", lambda: run("gh login", GH_LOGIN, self.keys.github_token()))
-        step("adding Claude logins", claude)
-        step("adding a Codex login", lambda: self.give_codex(v, run, codex))
+        step("installing tools", lambda: self.run_setup(run, SETUP_SCRIPT, SHELL_SETUP=SHELL_SETUP))
+        if self.agents():
+            step("installing sr", lambda: self.install_sr(run, sr_from))
+        if "github" in parts:
+            step("adding the GitHub key", lambda: self.github_key(v, run))
+            step("signing in gh", lambda: run("gh login", GH_LOGIN, self.keys.github_token()))
+        if "claude" in parts:
+            step("adding Claude logins", claude)
+        if "codex" in parts:
+            step("adding a Codex login", lambda: self.give_codex(v, run, codex))
         if self.keys.granted(self.uuid(v)):
             step("sending secrets", lambda: self.push_secrets(v, run=run))
         host = self.dns_name(v)
         if host:
-            step("naming it %s" % host, lambda: run("DNS name", "bash -s", script_with(REGISTER_NAME, HOST=host)))
-        step("teaching the agents about this VM", lambda: self.give_skill(v, run))
-        step("checking sr accounts", lambda: run("sr", "bash -s", SR_TIDY))
+            eprint("%s: naming it %s" % (name, host))
+            try:
+                run("DNS name", "bash -s", script_with(REGISTER_NAME, HOST=host))
+            except LabError as e:  # many routers do not learn names, and the address works
+                eprint("%s: the router does not know %s; use the address %s instead" % (name, host, run.address))
+                if self.verbose:
+                    eprint("lab: %s" % e)
+                host = None
+        if self.agents():
+            step("teaching the agents about this VM", lambda: self.give_skill(v, run, host or run.address))
+        if "claude" in parts:
+            step("checking sr accounts", lambda: run("sr", "bash -s", SR_TIDY))
         tags = vm_tags(v)
         if MANAGED_TAG not in tags:
             check(self.runner, v["node"], set_tags_argv(v["vmid"], sorted(tags + [MANAGED_TAG])))
-        return self.finish_provision(name, todo)
+        return self.finish_provision(name, todo, None if host else run.address)
 
     # ---- desktop ----
     def cmd_desktop(self, a):
@@ -3868,9 +3973,10 @@ class Lab:
 
     def setup_desktop(self, v):
         run = self.connect(v)
+        shell = for_parts(SHELL_SETUP, self.shell_agents(run))
         eprint("%s: installing the desktop (about a minute)" % v["name"])
         run("desktop setup", "bash -s", script_with(DESKTOP_SETUP, SESSION=DESKTOP_SESSION, UNIT=DESKTOP_UNIT,
-                                                    SHELL_SETUP=SHELL_SETUP), stream=True, timeout=1800)
+                                                    SHELL_SETUP=shell), stream=True, timeout=1800)
         print("desktop is ready: lab desktop %s" % v["name"])
         return 0
 
@@ -3922,6 +4028,7 @@ class Lab:
                 and tag in vm_tags(v)] + [m for m in self.machines.all() if tag in vm_tags(m)]
 
     def cmd_provision(self, a):
+        self.check_parts(a)
         return self.provision(self.find_any(a.target, a.node), a.sr_from, a.codex)
 
     def cmd_upgrade(self, a):
@@ -3939,6 +4046,9 @@ class Lab:
             eprint("== %s" % v["name"])
             try:
                 run = self.connect(v)
+                if not self.agents() and not run("checking for sr", VM_PATH + "command -v sr || true").strip():
+                    print("%s has no agents, so there is nothing to upgrade" % v["name"])
+                    continue
                 self.install_sr(run, a.sr_from)
                 run("sr upgrade", VM_PATH + "sr upgrade", stream=True)
             except LabError as e:
@@ -3965,13 +4075,19 @@ class Lab:
         self.keys.return_codex(name, text, ident(v))
 
     def drop_github_key(self, v):
-        if MANAGED_TAG not in vm_tags(v):
+        """Only if lab added one. A VM set up before lab took notes of that may
+        have one if the person uses GitHub logins; else do not bother gh."""
+        d = self.keys.load()
+        maybe = MANAGED_TAG in vm_tags(v) and ("github" in self.cfg["provision"] or d["github"]
+                                               or "gh" in v.get("added", []))
+        if ident(v) not in d["github_keys"] and not maybe:
             return
         prefix = "lab/%s/" % ident(v)
         try:
             for k in json.loads(self.gh(["api", "--paginate", "user/keys"]) or "[]"):
                 if k["title"].startswith(prefix):
                     self.gh(["api", "-X", "DELETE", "user/keys/%d" % k["id"]])
+            self.keys.note_github_key(ident(v), False)
         except LabError as e:
             eprint("lab: warning: could not remove GitHub key %s*: %s" % (prefix, e))
 
@@ -4000,7 +4116,7 @@ class Lab:
         if not a.target:
             raise LabError('usage: lab agent start <vm or machine> "prompt" [--dir D] [--worktree NAME] '
                            '[-- claude|codex options...]')
-        command = list(a.cmd or ["claude"])
+        command = list(a.cmd or self.agents()[:1] or ["claude"])
         if command[0] not in ("claude", "codex"):
             raise LabError("the command after -- must start with claude or codex, not '%s'" % command[0])
         if a.base and not a.worktree:
@@ -4014,11 +4130,14 @@ class Lab:
         if where == home or where.startswith(home + "/"):
             where = "~" + where[len(home):]
         prompt, v = self.agent_prompt(a), self.find_any(a.target, a.node)
+        how = v["name"]  # for: "claude is not installed here; run: lab provision ..."
+        if command[0] not in self.cfg["provision"]:
+            how += ", after: " + self.turn_on(command[0])
         sid = secrets.token_hex(4)
         packed = base64.b64encode(b"".join(w.encode() + b"\0" for w in command)).decode()
         where = self.agent_run(v, AGENT_START, "start", ID=sid, AGENT=command[0], COMMAND=packed, DIR=where,
                                WORKTREE=a.worktree or "", BASE=a.base or "", PROMPT=prompt, LOOP=AGENT_LOOP,
-                               TITLE=" ".join(prompt.split())[:200], WHERE=v["name"]).strip()
+                               TITLE=" ".join(prompt.split())[:200], WHERE=how).strip()
         self.remember_agent(sid, v)
         eprint("started %s on %s in %s\nfollow it with: lab agent events %s -f" % (command[0], v["name"], where, sid))
         print(sid)
