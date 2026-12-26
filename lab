@@ -2470,12 +2470,18 @@ def split_endpoint(s):
     return None, s
 
 
+def rsync_options(version_text):
+    """-s keeps names away from the remote shell. Without it, rsync 3.2.4 to 3.2.7
+    let that shell run what is between backticks in a name."""
+    m = re.search(r"rsync\s+version v?(\d+)\.(\d+)\.(\d+)", version_text)
+    return ["-s"] if m and "openrsync" not in version_text and tuple(map(int, m.groups())) >= (3, 2, 4) else []
+
+
 def rsync_remote_path(path, version_text):
     """Older rsyncs, and the one in macOS, let the remote shell split a path at
     spaces. Wildcards are left for it to expand."""
-    m = re.search(r"rsync\s+version v?(\d+)\.(\d+)\.(\d+)", version_text)
-    if m and "openrsync" not in version_text and tuple(map(int, m.groups())) >= (3, 2, 4):
-        return path  # escapes it itself
+    if rsync_options(version_text):
+        return path
     return re.sub(r"([\s'\"\\$&;()<>|`#!])", r"\\\1", path)
 
 
@@ -4749,7 +4755,7 @@ class Lab:
                 src, dst = remote(spath), dpath
             if not dname and dst.endswith("/"):
                 os.makedirs(dst, exist_ok=True)
-            rc = on_this_computer(["rsync", "-a", "--partial", "--progress", "-e", "ssh -F " + config,
+            rc = on_this_computer(["rsync", "-a", *rsync_options(version), "--partial", "--progress", "-e", "ssh -F " + config,
                                    "--", src, dst]).returncode
         if rc != 0:
             raise LabError("copy failed (rsync exit %s)%s" % (

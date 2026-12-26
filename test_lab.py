@@ -1841,6 +1841,24 @@ class MachineTest(Base):
         self.assertEqual(lab.rsync_remote_path("my dir/*.txt", "openrsync: protocol version 29"), "my\\ dir/*.txt")
         self.assertEqual(lab.rsync_remote_path("my dir", "rsync  version 3.4.1  protocol version 32"), "my dir")
 
+    def test_names_do_not_reach_the_remote_shell(self):
+        """rsync 3.2.4 to 3.2.7 forget to escape a backtick, so the shell would run what is inside."""
+        for version, options in (("rsync  version 3.2.7  protocol version 31", ["-s"]),
+                                 ("rsync  version 3.4.1  protocol version 32", ["-s"]),
+                                 ("rsync  version 3.2.3  protocol version 31", []),  # lab escapes for these
+                                 ("openrsync: protocol version 29\nrsync version 2.6.9 compatible", [])):
+            with self.subTest(version=version):
+                l, calls = self.make([vm(100, "a")]), []
+
+                def run(argv, **kw):
+                    calls.append(argv)
+                    return types.SimpleNamespace(returncode=0, stdout=version, stderr="")
+                with mock.patch.object(lab, "on_this_computer", run):
+                    self.call(l, "cp", "a:x`id`", self.dir)
+                self.assertEqual(calls[-1][0], "rsync")
+                self.assertEqual([x for x in calls[-1] if x == "-s"], options)
+                self.assertTrue(calls[-1][-2].endswith(":x`id`" if options else ":x\\`id\\`"), calls[-1])
+
     def test_copy_goes_through_this_computer_if_needed(self):
         self.add()
         self.replies["mktemp -d ./"] = ""
