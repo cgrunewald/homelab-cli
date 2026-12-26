@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.0 - 2026-12-26
+
+- `lab --cli` prints a guide for AI agents: how to use `lab` and set it up, what is configured on
+  this computer, and what to ask you before doing.
+- `lab --help` groups the commands by task. The help of each command says what it does, explains
+  every argument and has examples.
+- `lab keys setup` without a terminal says so, and no longer ends with a Python error.
+
 ## 0.4.2 - 2026-12-26
 
 - Security: `lab cp` from or to a VM no longer lets the shell there run what is between

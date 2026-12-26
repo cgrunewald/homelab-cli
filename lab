@@ -43,6 +43,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 import traceback
@@ -3762,7 +3763,10 @@ class Lab:
         """Offer a VM login for each part that is on: every Claude account in sr (without
         any, one named main), and one Codex login."""
         def ask(q):
-            return input(q + " [Y/n] ").strip().lower() in ("", "y", "yes")
+            try:
+                return input(q + " [Y/n] ").strip().lower() in ("", "y", "yes")
+            except EOFError:
+                raise LabError("run this in a terminal: it asks questions and opens a browser")
 
         def accounts():
             with contextlib.suppress(NotInstalled):
@@ -5005,28 +5009,415 @@ class Lab:
 # Argument parsing
 # --------------------------------------------------------------------------
 
+COMMAND_GROUPS = (
+    ("Set up", ("init", "image", "bootstrap", "machine", "completion")),
+    ("Look around", ("ls", "load", "info", "nodes")),
+    ("Make and change VMs", ("new", "resize", "snap", "start", "stop", "reboot", "rm")),
+    ("Work on VMs and machines", ("ssh", "run", "cp", "desktop", "tag", "note")),
+    ("Tools, logins and secrets", ("provision", "upgrade", "keys", "secrets")),
+    ("Claude and Codex sessions", ("agent",)),
+)
+
+# For each command: what it does, then examples as (command, comment).
+HELP = {
+    "init": ("Asks for the nodes, users, DNS domain and logins, checks the nodes over SSH and writes the config "
+             "file. Run it again to change something. An option answers its question; with --yes nothing is asked, "
+             "and what you do not give stays as it is. \"none\" means no value.",
+             [("lab init", "answer the questions"),
+              ("lab init --nodes node1,node2 --vm-user me --yes", "in a script")]),
+    "ls": ("Lists VMs and machines, with their size and tags. For what they use right now, see: lab load",
+           [("lab ls --tag dev --ips", "with this tag, and with addresses"), ("lab ls --json", "for scripts")]),
+    "load": ("Shows the CPU load, RAM and disk that each VM and machine uses right now. \"2.5 of 4\" is the 1-minute "
+             "load average and the number of cores. \"?\" means it is on but did not answer.",
+             [("lab load", ""), ("lab load --tag dev --json", "for scripts")]),
+    "nodes": ("Shows what the running VMs were promised on each node, what is really in use, and how many more "
+              "VMs of the default size fit.", [("lab nodes", "")]),
+    "machine": ("Adds a Linux computer that is not a Proxmox VM, such as a desktop or NAS. Your SSH key must already "
+                "be on it. Give it tools and logins with lab provision. Removing one only makes lab forget it and "
+                "takes back its logins.",
+                [("lab machine add nas me@192.0.2.20", ""), ("lab machine ls", ""),
+                 ("lab machine rm nas", "")]),
+    "info": ("Shows the size, use, addresses, tags, note and snapshots of one VM or machine.",
+             [("lab info web", ""), ("lab info 101 --json", "by VMID, for scripts")]),
+    "new": ("Clones the newest image on a node, starts the VM and provisions it. Without --node it picks the node with "
+            "the most room. It takes about a minute. The node needs an image first: lab image build",
+            [("lab new web", ""), ("lab new api --cores 8 --ram 16G --disk 120G --tags dev,api", ""),
+             ("lab new big --node node1 --note \"load tests\"", "")]),
+    "resize": ("Changes the cores, RAM or disk of a VM. Disks can only grow, and grow while the VM runs. New cores and "
+               "RAM count after a reboot.",
+               [("lab resize web --disk 120G", ""), ("lab resize web --cores 8 --ram 16G --reboot", "")]),
+    "image": ("Builds the image that lab new clones: Ubuntu with git, Docker, Node.js and your SSH keys. It runs as root on "
+              "the node and takes several minutes. Each node that gets VMs needs one. Build again to refresh it.",
+              [("lab image build --node node1", ""), ("lab image ls", "")]),
+    "bootstrap": ("Sets up a freshly installed Proxmox node, and is safe to run again. It gives this computer SSH access, "
+                  "makes a ZFS pool on the blank disk, switches to the no-subscription repository, upgrades every "
+                  "package and builds the VM image. It shows its plan and asks first. It never erases a disk.",
+                  [("lab bootstrap node2 192.0.2.12", "")]),
+    "provision": ("Sets up a VM or machine: SSH key, git identity, and the tools and logins you turned on with lab init "
+                  "--provision. lab new does this for you. If a step failed, fix the cause and run it again.",
+                  [("lab provision web", ""), ("lab provision web --codex own", "with a Codex login of its own")]),
+    "upgrade": ("Updates sr and the agent CLIs, such as Claude Code and Codex, where lab installed them.",
+                [("lab upgrade web", ""), ("lab upgrade --all", "")]),
+    "keys": ("Manages the logins that lab copies to VMs. Programs on a VM can use them as you. Turn logins on "
+             "with: lab init --provision",
+             [("lab keys setup", "sign in for each login that is on"), ("lab keys ls", ""),
+              ("lab keys add claude work", "one more Claude account"), ("lab keys rm claude work", "")]),
+    "secrets": ("Keeps secrets on this computer and gives each one only to the VMs and machines you choose. There, they "
+                "are in memory, and a command gets one with: lab-run NAME -- command",
+                [("lab secrets set API_KEY", "asks for the value, or reads it from stdin"),
+                 ("lab secrets grant web API_KEY", ""), ("lab secrets revoke web API_KEY", ""),
+                 ("lab secrets push web", "send them again, such as after a change")]),
+    "ssh": ("Opens a shell, or runs the command after --. Exits with the exit code of that command. "
+            "Quote pipes and variables that are meant for the other side.",
+            [("lab ssh web", ""), ("lab ssh web -- 'cd app && git status'", ""), ("lab ssh node1", "a Proxmox node")]),
+    "run": ("Runs the command after -- on each VM, machine or node at the same time. With several, each line of "
+            "output starts with the name, and the exit code is 1 if it failed on any. With one, it is that of the "
+            "command.",
+            [("lab run web api -- uptime", ""), ("lab run --tag dev -- 'cd app && git pull'", ""),
+             ("lab run --all -- df -h /", "")]),
+    "cp": ("Copies files and directories. A path on a VM or machine is name:path, from the home directory there. "
+           "Between two of them, the copy goes directly if they can connect.",
+           [("lab cp notes.txt web:docs/", ""), ("lab cp web:app/log.txt .", ""), ("lab cp web:data api:", "")]),
+    "desktop": ("Opens the graphical desktop of a VM in your VNC viewer, through SSH. Install it on the VM first.",
+                [("lab desktop setup web", "install it, once"), ("lab desktop web", "open it")]),
+    "tag": ("Shows or changes tags. +foo adds, -foo removes, and foo,bar replaces all of them.",
+            [("lab tag web", "show"), ("lab tag web +prod -dev", ""), ("lab tag web --clear", "")]),
+    "note": ("Shows the note of a VM or machine, or replaces it with the text you give.",
+             [("lab note web", "show"), ("lab note web \"runs the demo until June\"", ""), ("lab note web --clear", "")]),
+    "start": ("Starts a VM, if its node has room for it.", [("lab start web", "")]),
+    "reboot": ("Reboots a VM. This ends anything running on it, and applies new cores and RAM.",
+               [("lab reboot web", "")]),
+    "stop": ("Shuts a VM down cleanly. With --force it cuts the power.",
+             [("lab stop web", ""), ("lab stop web --force", "if it does not react")]),
+    "snap": ("Manages snapshots of a VM's disk. A rollback does not ask. It loses everything since the "
+             "snapshot and leaves the VM off.",
+             [("lab snap web create before-upgrade --desc \"still on version 1\"", ""), ("lab snap web", "list them"),
+              ("lab snap web rollback before-upgrade", ""), ("lab snap web rm before-upgrade", "")]),
+    "completion": ("Sets up tab completion, also for the names of VMs and machines.",
+                   [("lab completion fish --install", ""), ("lab completion zsh", "print the script")]),
+    "rm": ("Stops a VM hard and deletes it with its disks and snapshots. This cannot be undone. It asks first. It does not "
+           "delete machines; to forget one, use: lab machine rm",
+           [("lab rm web", "")]),
+    "agent": ("Runs Claude Code or Codex on a VM or machine. The session keeps running when you disconnect. Nobody is there to "
+              "answer permission prompts, so give the agent the options it needs after --.",
+              [("lab agent start web \"fix it\" -- claude --permission-mode acceptEdits", ""),
+               ("lab agent ls", ""), ("lab agent events 3fa9 -f", "follow it live"),
+               ("lab agent send 3fa9 \"now add a test\"", "go on with the same conversation"),
+               ("lab agent wait 3fa9", "wait, then print the answer")]),
+}
+ARGUMENT_HELP = {
+    "target": "name of a VM or machine, or a VMID", "rm target": "name of a VM, or a VMID", "start target": "name of a VM, or a VMID",
+    "stop target": "name of a VM, or a VMID", "reboot target": "name of a VM, or a VMID",
+    "resize target": "name of a VM, or a VMID", "snap target": "name of a VM, or a VMID", "new name": "name of the new VM", "node": "name of the Proxmox node",
+    "machine action": "what to do (default: ls)", "machine name": "what to call the machine",
+    "image action": "what to do", "keys action": "what to do (default: ls)", "keys provider": "kind of login",
+    "keys name": "name of the account, such as work", "secrets action": "what to do (default: ls)",
+    "secrets args": "a secret for set and rm; a VM or machine, then secrets, for the others",
+    "ssh target": "name of a VM, machine or node, or a VMID", "run targets": "names of VMs, machines or nodes, or VMIDs",
+    "agent action": "what to do", "agent target": "a VM or machine for start and ls; else a session ID or its start",
+    "agent text": "what the agent should do (start, send); without it, read from stdin",
+    "desktop args": "the VM, after \"setup\" to install a desktop", "cp source": "path here, or name:path",
+    "cp dest": "path here, or name:path", "note text": "the new note", "snap action": "what to do (default: ls)",
+    "snap snap": "name of the snapshot",
+}
+USAGE = {
+    "ssh": "lab ssh [--node NODE] [--user USER] target [-- command...]",
+    "run": "lab run [--all] [--tag TAG] [name...] -- command...",
+    "agent": """lab agent start <vm or machine> "prompt" [--dir DIR] [--worktree NAME]
+                       [--base REF] [-f] [-- claude|codex options...]
+       lab agent ls [vm or machine] [--json]
+       lab agent events <id> [-f] [--since N] [--json | --raw]
+       lab agent send <id> "prompt" [-f]
+       lab agent wait <id> [--json]
+       lab agent stop|rm <id>""",
+    "secrets": """lab secrets [ls]
+       lab secrets set|rm NAME
+       lab secrets grant|revoke <vm or machine> NAME...
+       lab secrets push <vm or machine>""",
+    "keys": """lab keys [ls | setup]
+       lab keys add github|claude|codex [name]
+       lab keys rm github|claude|codex [name]""",
+    "machine": """lab machine [ls]
+       lab machine add <name> [user@host] [--port PORT] [--fingerprint FP]
+       lab machine rm <name> [--force]""",
+    "snap": """lab snap <vm> [ls] [--json]
+       lab snap <vm> create <snapshot> [--desc DESC]
+       lab snap <vm> rollback|rm <snapshot>""",
+    "desktop": """lab desktop <vm>
+       lab desktop setup <vm>""",
+}
+
+GUIDE = r'''# lab: a guide for agents
+
+`lab` manages Proxmox VMs, and other Linux machines, over SSH from this computer. There
+is no server and no API to call: run the command. This text is for lab @VERSION@.
+
+## On this computer
+
+@STATE@
+
+## Rules
+
+1. Look before you change something: `lab ls --json`, then `lab info <name> --json`.
+2. A VM that you did not make may hold someone's work. Ask the user before you change it, and
+   always before `rm`, `stop`, `reboot`, `resize --reboot`, `snap rollback` and `snap rm`. `rm`
+   cannot be undone, and a rollback loses everything since the snapshot. `lab` makes no backups.
+3. **`stop`, `reboot`, `snap rollback` and `snap rm` never ask: they act at once.** `rm`, `machine`,
+   `bootstrap` and `init` refuse without a terminal, and name the option that says yes. Add it only if
+   the user agreed to exactly that.
+4. If a node has no room, choose another node or a smaller size, or ask. `--force`
+   overloads the node for every VM on it.
+5. Never read or print logins and secrets, such as the files in `~/.config/lab/keys`. If a
+   secret is missing, ask the user to run `lab secrets set NAME` themselves.
+6. Use names, not addresses, and `lab ssh`, not `ssh`: it checks the VM's host key.
+
+## Look
+
+```bash
+lab ls --json              # name, vmid, type, node, status, tags, cpus, memory_bytes
+lab load --json            # the same, with load, memory_used_bytes, disk_used_bytes
+lab info web --json        # the same for one, with ips, description and snapshots
+lab nodes --json           # node, online, has_image, more_vms, ram_limit, ram_promised
+```
+
+`type` is `vm`, `machine` or `template`. A machine has no VMID or node. If two nodes have a VM
+of the same name, add `--node <node>`. `more_vms` counts VMs of the default size. No field says
+whether a VM is still needed: show the user what you see, and let them decide.
+
+Output is on stdout; progress, warnings and errors are on stderr and start with `lab:`. The exit
+code is 0 if it worked, 1 if it failed and 2 for wrong usage. `lab ssh`, and `lab run` with
+one name, exit with the code of your command, or 255 if the connection failed.
+
+## Make a VM and work on it
+
+```bash
+lab new web --cores 4 --ram 8G --tags dev --note "demo for the user"
+lab ssh web -- 'git clone https://github.com/me/app && cd app && npm ci'
+lab cp ./config.json web:app/
+lab run web api -- 'systemctl --failed'
+lab resize web --disk 120G
+```
+
+- `lab new` takes about a minute: allow five. It uses the node with the most room that has an image,
+  or the one in `--node`. It worked if it ends with "is ready".
+- If it says that no IP was reported, the VM runs but is not set up. Repeat `lab info web` until it
+  shows an IP, for up to 5 minutes, then run `lab provision web`.
+- `sudo` on a VM needs no password. Docker and Node.js are there; install what else you need.
+- Quote what comes after `--`, so that pipes, `&&` and `$` reach the VM.
+- Each `lab ssh` is a new shell: `cd` in the same command. In a loop, add `</dev/null`.
+- For a server, or work that must outlive the connection, use Docker or a user service:
+  `lab ssh web -- 'systemd-run --user --unit app --working-directory "$HOME/app" npm start'`. Then
+  `journalctl --user -u app` has its output. After a reboot it is gone, unlike an enabled unit file.
+- With the DNS domain set, a web server on the VM is at `http://<name>.<domain>:<port>` if it
+  listens on `0.0.0.0`. Otherwise use the address in `ips`.
+
+Before something risky, take a snapshot. Stop databases first, so that their files are complete:
+
+```bash
+lab snap web create before-upgrade
+lab snap web rollback before-upgrade    # acts at once, and leaves the VM off
+lab start web
+```
+
+To use a secret, such as an API key, on a VM:
+
+```bash
+lab secrets set API_KEY                 # the user does this, in a terminal
+lab secrets grant web API_KEY           # sends it now, or when lab starts the VM
+lab ssh web -- 'cd app && lab-run API_KEY -- npm start'
+```
+
+`lab-run A B -- command` puts the secrets A and B in the environment of that command only. They are
+in memory there: `lab start` and `lab reboot` send them again, and `lab secrets push web` does after
+any other restart.
+
+## Start agents on a VM
+
+This needs the `claude` or `codex` login, and a VM provisioned since it was turned on.
+
+```bash
+lab agent start web "fix the failing tests" --dir app -- codex --sandbox workspace-write
+lab agent start web "fix the typos" --dir app -- claude --permission-mode acceptEdits
+lab agent wait 3fa9c1d2         # blocks until the turn is done, then prints the answer
+lab agent events 3fa9c1d2 --json --since 40
+lab agent send 3fa9c1d2 "now add a test"
+lab agent ls --json             # id, on, state, agent, dir, title, turns
+```
+
+`start` prints only the session ID on stdout. `wait` has no time limit, and exits with 1 if the turn
+failed; the session goes on if you stop waiting. `lab agent stop` ends a turn.
+
+Name the agent after `--`; without it, the first whose login is on is used. Nobody can answer
+permission prompts there, so what no option allows is refused. `acceptEdits` lets Claude edit files but
+not run your tests: for that, add `--allowedTools "Bash(npm test:*)"`. Codex needs a git repository,
+or `--skip-git-repo-check`. Ask the user before you use an option that allows everything.
+
+## Set up
+
+Check first; much may be done already. The steps marked "user" need a password, a browser or a
+decision: ask the user to do them in their own terminal.
+
+1. This computer needs Python 3.9 (`python3 --version`), OpenSSH 8.5 (`ssh -V`) and the key
+   `~/.ssh/id_ed25519` (if missing: `ssh-keygen -t ed25519`). If the key has a passphrase, it must be
+   in the SSH agent (`ssh-add -l`).
+2. (user) Each Proxmox node must let this computer in as root, under the node's own name:
+
+   ```
+   # ~/.ssh/config
+   Host node1 node2
+     User root
+   ```
+
+   If a name does not resolve, give that node its own `Host` block with a `HostName` line. Then
+   `ssh-copy-id node1`. Check it with `ssh -o BatchMode=yes node1 hostname`: it must print
+   `node1` and ask nothing.
+3. Write the config, and read what it says about each node:
+
+   ```bash
+   lab init --nodes node1,node2 --vm-user me --domain lan --yes
+   ```
+
+   `--domain` is the DNS domain in which the router knows VMs by name, or `none`. Ask the user.
+4. Build an image on each node that gets VMs. This runs as root on the node and takes several
+   minutes, so allow 30 or run it in the background:
+
+   ```bash
+   lab nodes --json                # has_image
+   lab image build --node node1
+   ```
+5. (user) Logins are optional and off. **Every program on a VM can use them as the user**, so let the
+   user choose. Then you can run the first line; `--provision` replaces the whole list. VMs that
+   exist get them with `lab provision <name>`:
+
+   ```bash
+   lab init --provision github,claude --yes
+   lab keys setup                  # user: opens a browser
+   ```
+6. Try it: `lab new test`, then `lab ssh test -- hostname`. Offer to delete it again.
+
+For Linux computers that are not VMs, no Proxmox is needed. The user first runs
+`ssh-copy-id me@192.0.2.20`:
+
+```bash
+lab machine add nas me@192.0.2.20      # refuses, and shows the fingerprint
+lab machine add nas me@192.0.2.20 --fingerprint SHA256:abc
+lab provision nas
+```
+
+The refusal shows how the user can check the fingerprint on the machine. `lab provision` works only in
+the home directory there, without `sudo`, but it copies the logins that are on: say so first. A machine
+is somebody's computer, not a throwaway VM: do not stop services or install system packages there
+unless the user asks. `lab rm` refuses machines; `lab machine rm nas` makes `lab` forget one.
+
+A freshly installed Proxmox node can be set up with `lab bootstrap`. It upgrades every package and
+may reboot, so show the user its plan first; without `--yes` it only prints it.
+
+## If something fails
+
+- `lab -v <command>` shows each SSH command and the nodes that were skipped.
+- `~/.local/state/lab/lab.log` has past commands with their errors.
+- "could not log in": try `ssh -o BatchMode=yes <node> true`. An unknown host key, or an SSH key
+  that is not in the agent, are the usual causes.
+- If `lab provision` ends with something incomplete, fix the warning and run it again. That is safe.
+- After a `lab snap ... rollback`, the VM is off: `lab start <name>`.
+
+## All commands
+
+`lab <command> --help` has every option, with examples.
+
+@COMMANDS@
+
+So that agents find this guide, add this line to `AGENTS.md` or `CLAUDE.md`:
+
+    Before you use the `lab` command, run `lab --cli` and follow it.
+'''
+
+
+def command_list(parser):
+    sub = next(x for x in parser._actions if isinstance(x, argparse._SubParsersAction))
+    helps = {x.dest: x.help for x in sub._choices_actions}
+    return "\n\n".join("%s:\n%s" % (title, "\n".join("  %-11s %s" % (c, helps[c]) for c in commands))
+                       for title, commands in COMMAND_GROUPS)
+
+
+def guide_state():
+    """What an agent wants to know first, without asking any node."""
+    try:
+        cfg, machines = load_config(warn=False), [m["name"] for m in Machines().all()]
+    except LabError as e:
+        return "The configuration cannot be used until this is fixed: %s" % e
+    if not cfg["nodes"] and not machines:
+        return "`lab` is not set up yet: there are no nodes in `%s`. Start with \"Set up\" below." % config_path()
+    row = lambda name, values: "- %s: %s" % (name, ", ".join(values) or "none")
+    return "\n".join(["`lab` is set up, in `%s`:" % config_path(), "", row("Proxmox nodes", cfg["nodes"]),
+                      row("Linux machines", machines), row("User on VMs", [cfg["vm_user"] or "the local username"]),
+                      row("DNS domain", [cfg["domain"]] if cfg["domain"] else []),
+                      row("Logins that VMs get", cfg["provision"])])
+
+
+class MainParser(argparse.ArgumentParser):
+    def format_help(self):
+        return HELP_TEXT % {"commands": command_list(self), "url": URL}
+
+
+URL = "https://github.com/cgrunewald/homelab-cli"
+HELP_TEXT = """lab manages Proxmox VMs, and other Linux machines, from your terminal over SSH.
+
+usage: lab [options] <command> ...
+
+%(commands)s
+
+Options, before the command:
+  --nodes NODES    use these nodes, comma-separated, not those in the config
+  --ssh-user USER  SSH user for the nodes (default: from ~/.ssh/config)
+  -v, --verbose    show SSH commands, and nodes that were skipped
+  --version        show the version
+  --cli            print a guide for AI agents: how to use lab and set it up
+  -h, --help       show this help, or that of a command
+
+New here? Run: lab init
+An AI agent? Run: lab --cli
+Options and examples of a command: lab <command> --help
+Documentation: %(url)s
+"""
+
+
+class PrintGuide(argparse.Action):
+    def __call__(self, parser, *_):
+        text = GUIDE.strip()
+        for k, x in dict(VERSION=VERSION, STATE=guide_state(), COMMANDS=command_list(parser)).items():
+            text = text.replace("@%s@" % k, x)
+        print(text)
+        parser.exit()
+
+
+def explain(sub):
+    """Give every command its description, examples, and help for each argument."""
+    for name, sp in sub.choices.items():
+        about, examples = HELP[name]
+        width = max([len(x) for x, y in examples if y] or [0])
+        sp.description = textwrap.fill(about, 78)
+        sp.epilog = "examples:\n" + "\n".join(
+            "  %-*s  # %s" % (width, x, y) if y else "  " + x for x, y in examples)
+        sp.formatter_class = argparse.RawDescriptionHelpFormatter
+        sp.usage = USAGE.get(name)
+        for x in sp._actions:
+            x.help = x.help or ARGUMENT_HELP.get("%s %s" % (name, x.dest)) or ARGUMENT_HELP.get(x.dest)
+
+
 def build_parser():
-    p = argparse.ArgumentParser(
-        prog="lab",
-        description="Manage Proxmox VMs, and other Linux machines, over SSH. "
-                    "Tags and notes of VMs are stored in Proxmox; those of machines on this computer.",
-        epilog="Targets may be a VMID (101) or the name of a VM or machine (claude-1, case-insensitive). "
-               "Nodes are reached as 'ssh <node>'; set 'User root' for them in ~/.ssh/config, "
-               "or pass --ssh-user root.",
-    )
+    p = MainParser(prog="lab")
     p.add_argument("--version", action="version", version="lab " + VERSION)
+    p.add_argument("--cli", action=PrintGuide, nargs=0, help="print a guide for AI agents")
     p.add_argument("-v", "--verbose", action="store_true", help="show skipped nodes and ssh commands")
     p.add_argument("--ssh-user", help="SSH user for nodes (default: none, use ~/.ssh/config)")
     p.add_argument("--nodes", help="comma-separated node list (overrides LAB_NODES/config)")
-    sub = p.add_subparsers(dest="command", metavar="<command>")
+    sub = p.add_subparsers(dest="command", metavar="<command>", parser_class=argparse.ArgumentParser)
 
     def target_opts(sp):
         sp.add_argument("--node", help="restrict target lookup to this node")
 
-    s = sub.add_parser("init", help="answer a few questions and write the config file; run it again to change it",
-                       description="Asks for the nodes, users, DNS domain and logins, checks the nodes over SSH and "
-                                   "writes the config file. An option answers its question; with --yes nothing is "
-                                   "asked, and what you do not give stays as it is. \"none\" means no value.")
+    s = sub.add_parser("init", help="answer a few questions and write the config file")
     # Also accepted before the command, like everywhere.
     s.add_argument("--nodes", default=argparse.SUPPRESS, help="comma-separated Proxmox nodes")
     s.add_argument("--ssh-user", default=argparse.SUPPRESS, help="SSH user for the nodes")
@@ -5043,7 +5434,7 @@ def build_parser():
     s.add_argument("--ips", action="store_true", help="fetch live IPv4s via guest agent")
     s.add_argument("--json", action="store_true", help="JSON output")
 
-    s = sub.add_parser("load", help="show the CPU load, RAM and disk use of VMs and machines right now")
+    s = sub.add_parser("load", help="show the CPU load, RAM and disk in use right now")
     s.add_argument("--type", choices=["vm", "machine"], help="only this type")
     s.add_argument("--tag", action="append", help="only those with this tag (repeatable, AND)")
     s.add_argument("--node", help="only VMs on this node")
@@ -5052,7 +5443,7 @@ def build_parser():
     s = sub.add_parser("nodes", help="show how much room each Proxmox node has")
     s.add_argument("--json", action="store_true", help="JSON output")
 
-    s = sub.add_parser("machine", help="add or remove Linux machines that are not VMs: add | ls | rm")
+    s = sub.add_parser("machine", help="add, list or remove Linux machines that are not VMs")
     s.add_argument("action", nargs="?", default="ls", choices=["ls", "add", "rm"])
     s.add_argument("name", nargs="?")
     s.add_argument("address", nargs="?", help="user@host, if the name is not enough to reach it (add)")
@@ -5060,14 +5451,14 @@ def build_parser():
     s.add_argument("--fingerprint", help="trust this host key without asking (add)")
     s.add_argument("--force", action="store_true", help="do not ask for confirmation (rm)")
 
-    s = sub.add_parser("info", help="show details for one VM or machine")
+    s = sub.add_parser("info", help="show one VM or machine in detail")
     s.add_argument("target")
     target_opts(s)
     s.add_argument("--json", action="store_true", help="JSON output")
 
-    s = sub.add_parser("new", help="clone a VM from a template")
+    s = sub.add_parser("new", help="make a VM, start it and set it up")
     s.add_argument("name")
-    s.add_argument("--node", help="node to create on (default: the one with the most room)")
+    s.add_argument("--node", help="node to create on (default: the one with the most room and an image)")
     s.add_argument("--template", type=int, help="template VMID (default: newest lab image on the node)")
     s.add_argument("--vmid", type=int, help="VMID to use (default: next free >= 100)")
     s.add_argument("--cores", type=int, help="number of CPU cores")
@@ -5089,7 +5480,7 @@ def build_parser():
 
     s.add_argument("--desktop", action="store_true", help="also install a desktop for \"lab desktop\"")
 
-    s = sub.add_parser("resize", help="change a VM's cores, RAM or disk size")
+    s = sub.add_parser("resize", help="change the cores, RAM or disk of a VM")
     s.add_argument("target")
     target_opts(s)
     s.add_argument("--cores", type=int, help="number of CPU cores")
@@ -5098,17 +5489,14 @@ def build_parser():
     s.add_argument("--reboot", action="store_true", help="reboot without asking, if cores or RAM changed")
     s.add_argument("--force", action="store_true", help="resize it even if the node has no room")
 
-    s = sub.add_parser("image", help="build or list VM images: build | ls")
+    s = sub.add_parser("image", help="build or list the images that VMs are made from")
     s.add_argument("action", choices=["build", "ls"])
-    s.add_argument("--node", help="node to build on (default: default_node)")
+    s.add_argument("--node", help="node to build on (default: default_node in the config, or the first node)")
     s.add_argument("--vmid", type=int, help="VMID to use (default: next free from 9001)")
     s.add_argument("--storage", help="Proxmox storage (default: chosen automatically)")
     s.add_argument("--disk", help="disk size (default: vm_disk in the config, 60G)")
 
-    s = sub.add_parser("bootstrap", help="set up a freshly installed Proxmox node; safe to run again",
-                       description="Gives this computer SSH access to the node, makes a ZFS pool on its blank disk, "
-                                   "switches to the no-subscription repository, upgrades every package and builds "
-                                   "the VM image. Shows the plan and asks first. It never erases a disk.")
+    s = sub.add_parser("bootstrap", help="set up a freshly installed Proxmox node")
     s.add_argument("node")
     s.add_argument("address", nargs="?", help="the node's IP address, if its name does not work yet")
     s.add_argument("--pool-disk", metavar="DISK", help="blank disk for the pool, by name or serial (default: the only one)")
@@ -5116,40 +5504,35 @@ def build_parser():
     s.add_argument("--yes", action="store_true", help="do not ask before making the changes")
     s.add_argument("--reboot", action="store_true", help="reboot without asking, if there is a new kernel")
 
-    s = sub.add_parser("provision", help="install tools and keys on a VM or machine; safe to run again")
+    s = sub.add_parser("provision", help="install tools and logins; safe to run again")
     s.add_argument("target")
     target_opts(s)
     s.add_argument("--codex", **codex)
     s.add_argument("--sr-from", **sr_from)
 
-    s = sub.add_parser("upgrade", help="update sr and every agent CLI on a VM or machine")
+    s = sub.add_parser("upgrade", help="update sr and the agent CLIs")
     s.add_argument("target", nargs="?")
     target_opts(s)
     s.add_argument("--all", action="store_true", help="every running VM and machine tagged " + MANAGED_TAG)
     s.add_argument("--sr-from", **sr_from)
 
-    s = sub.add_parser("keys", help="logins that lab gives to VMs: setup | ls | add | rm")
+    s = sub.add_parser("keys", help="manage the GitHub, Claude and Codex logins for VMs")
     s.add_argument("action", nargs="?", default="ls", choices=["ls", "setup", "add", "rm"])
     s.add_argument("provider", nargs="?", choices=["github", "claude", "codex"])
     s.add_argument("name", nargs="?")
 
-    s = sub.add_parser("secrets", help="give chosen VMs or machines secrets: set | grant | revoke | push | ls | rm",
-                       description="set NAME, rm NAME, grant VM NAME..., revoke VM NAME..., push VM. "
-                                   "On the VM: lab-run NAME... -- command")
+    s = sub.add_parser("secrets", help="give chosen VMs and machines API keys and other secrets")
     s.add_argument("action", nargs="?", default="ls", choices=["ls", "set", "rm", "grant", "revoke", "push"])
     s.add_argument("args", nargs="*", metavar="VM/NAME")
     target_opts(s)
 
-    s = sub.add_parser("ssh", help="ssh into a VM, machine or node; remote command goes after --")
+    s = sub.add_parser("ssh", help="open a shell or run a command on a VM, machine or node")
     s.add_argument("target")
     target_opts(s)
     s.add_argument("--user", help="VM login user (default: vm_user in the config)")
     s.add_argument("cmd", nargs="*", help="remote command (put it after --)")
 
-    s = sub.add_parser("agent", help="run claude or codex sessions on a VM or machine: start | ls | events | send | ...",
-                       description='start <vm or machine> "prompt" [-- claude|codex options...], ls [vm or machine], '
-                                   'events <id>, send <id> "prompt", wait <id>, stop <id>, rm <id>. The session keeps '
-                                   'running without this computer.')
+    s = sub.add_parser("agent", help="start, follow and answer sessions that run without you")
     s.add_argument("action", choices=["start", "ls", "events", "send", "wait", "stop", "rm"])
     s.add_argument("target", nargs="?", metavar="vm|id")
     s.add_argument("text", nargs="*", metavar="prompt")
@@ -5163,26 +5546,26 @@ def build_parser():
     s.add_argument("--json", action="store_true", help="one JSON object per event (events), or JSON output (ls, wait)")
     s.add_argument("--raw", action="store_true", help="the agent's own JSON events, unchanged (events)")
 
-    s = sub.add_parser("desktop", help="open a VM's desktop: lab desktop <vm>; install one: lab desktop setup <vm>")
+    s = sub.add_parser("desktop", help="open the graphical desktop of a VM")
     s.add_argument("args", nargs="+", metavar="[setup] vm")
     target_opts(s)
 
-    s = sub.add_parser("run", help="run a command on VMs, machines or nodes: lab run <name>... -- cmd")
+    s = sub.add_parser("run", help="run a command on several VMs, machines or nodes")
     s.add_argument("targets", nargs="*", metavar="name")
     s.add_argument("--all", action="store_true", help="every running VM and machine tagged " + MANAGED_TAG)
     s.add_argument("--tag", help="every running VM and machine with this tag")
 
-    s = sub.add_parser("cp", help="copy files: lab cp <src> <dst>, where a VM or machine side is name:path")
+    s = sub.add_parser("cp", help="copy files to, from or between VMs and machines")
     s.add_argument("source")
     s.add_argument("dest")
 
-    s = sub.add_parser("tag", help="show or change tags: +foo add, -foo remove, foo,bar replace")
+    s = sub.add_parser("tag", help="show or change tags")
     s.add_argument("target")
     s.add_argument("specs", nargs="*", help="+foo, -foo, or foo,bar")
     target_opts(s)
     s.add_argument("--clear", action="store_true", help="remove all tags")
 
-    s = sub.add_parser("note", help="show or set the note on a VM or machine")
+    s = sub.add_parser("note", help="show or change the note")
     s.add_argument("target")
     s.add_argument("text", nargs="*")
     target_opts(s)
@@ -5194,12 +5577,12 @@ def build_parser():
         target_opts(s)
         s.add_argument("--force", action="store_true", help=name + " it even if the node has no room")
 
-    s = sub.add_parser("stop", help="gracefully shut down a VM (qm shutdown)")
+    s = sub.add_parser("stop", help="shut a VM down")
     s.add_argument("target")
     target_opts(s)
     s.add_argument("--force", action="store_true", help="hard stop (qm stop)")
 
-    s = sub.add_parser("snap", help="manage snapshots: ls | create | rollback | rm")
+    s = sub.add_parser("snap", help="take, list, restore or delete snapshots")
     s.add_argument("target")
     s.add_argument("action", nargs="?", default="ls", choices=["ls", "create", "rollback", "rm"])
     s.add_argument("snap", nargs="?")
@@ -5211,10 +5594,11 @@ def build_parser():
     s.add_argument("shell", nargs="?", choices=["fish", "zsh", "bash"], help="default: your login shell")
     s.add_argument("--install", action="store_true", help="install it (fish), or show the line to add (zsh, bash)")
 
-    s = sub.add_parser("rm", help="stop and destroy a VM")
+    s = sub.add_parser("rm", help="delete a VM and its disks")
     s.add_argument("target")
     target_opts(s)
     s.add_argument("--force", action="store_true", help="do not ask for confirmation")
+    explain(sub)
     return p
 
 

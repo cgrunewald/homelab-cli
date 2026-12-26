@@ -119,7 +119,15 @@ Proxmox. On a node with less than 18G, lower `vm_ram` or `reserve_ram` in the
 
 ## Commands
 
-`lab <command> --help` lists the options.
+`lab --help` lists the commands, and `lab <command> --help` the options, with examples.
+
+For AI agents that run on your computer, `lab --cli` prints a guide: how to use `lab`, how to
+set it up, what is configured now, and when to ask you first. Add this to your `AGENTS.md` or
+`CLAUDE.md`:
+
+```
+Before you use the `lab` command, run `lab --cli` and follow it.
+```
 
 | Task | Commands |
 |---|---|

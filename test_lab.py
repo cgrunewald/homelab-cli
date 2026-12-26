@@ -2961,5 +2961,99 @@ class SnapTest(Base):
             self.assertEqual(self.rollback(status), "web rolled back to 'before'\n")
 
 
+class HelpTest(ConfigTest):
+    def setUp(self):
+        super().setUp()
+        self.parser = lab.build_parser()
+        self.sub = next(x for x in self.parser._actions if isinstance(x, lab.argparse._SubParsersAction))
+
+    def show(self, *argv):
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, COLUMNS="80"), contextlib.redirect_stdout(out):
+            self.assertEqual(lab.main(list(argv)), 0)
+        return out.getvalue()
+
+    def parses(self, line):
+        words = lab.shlex.split(line, comments=True)
+        self.assertEqual(words.pop(0), "lab", line)
+        i = lab.find_subcommand(words)
+        if i is not None and words[i] in ("ssh", "run", "agent") and "--" in words:
+            words = words[:words.index("--")]
+        try:
+            with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+                _, unknown = self.parser.parse_known_args(words)
+        except SystemExit:
+            self.fail("does not parse: " + line)
+        self.assertTrue(not unknown or words[i] == "tag", line)
+
+    def test_every_command_is_in_one_group_of_the_help(self):
+        listed = [c for _, commands in lab.COMMAND_GROUPS for c in commands]
+        self.assertEqual(sorted(listed), sorted(self.sub.choices))
+        text = self.show("--help")
+        for c in listed:
+            self.assertRegex(text, r"(?m)^  %s +\S" % c)
+        for part in ("lab init", "lab --cli", "lab <command> --help", "--verbose", "https://github.com/"):
+            self.assertIn(part, text)
+        self.assertEqual(self.show(), text)  # also without arguments
+
+    def test_help_fits_a_terminal(self):
+        for argv in [["--help"]] + [[c, "--help"] for c in self.sub.choices]:
+            for line in self.show(*argv).splitlines():
+                self.assertLessEqual(len(line), 80, (argv, line))
+
+    def test_each_command_explains_itself(self):
+        for name, sp in self.sub.choices.items():
+            with self.subTest(command=name):
+                self.assertTrue(sp.description)
+                self.assertEqual([x.dest for x in sp._actions if not x.help], [])
+                examples = [x for x in sp.format_help().partition("examples:\n")[2].splitlines() if x.strip()]
+                self.assertTrue(examples)
+                for line in examples:
+                    self.assertEqual(lab.shlex.split(line, comments=True)[:2], ["lab", name])
+                    self.parses(line)
+
+    def test_guide_for_agents(self):
+        text = self.show("--cli")
+        blocks = lab.re.findall(r"```bash\n(.*?)```", text, lab.re.S)
+        lines = [x for b in blocks for x in map(str.strip, b.splitlines()) if x.startswith("lab ")]
+        self.assertGreater(len(lines), 20)
+        for line in lines:
+            self.parses(line)
+        for c in self.sub.choices:
+            self.assertRegex(text, r"(?m)^  %s +\S" % c)
+        self.assertNotRegex(text, r"pve\d")
+        self.assertIn("never ask", text)
+        self.assertLess(len(text), 14000)  # it goes into an agent's context
+
+    def test_key_setup_without_a_terminal_says_so(self):
+        self.write({"nodes": ["alpha"], "provision": ["claude"], "secret_store": "file"})
+        err = io.StringIO()
+        with mock.patch.object(sys, "stdin", io.StringIO()), contextlib.redirect_stderr(err), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                mock.patch.object(lab.Lab, "sr_accounts", return_value=[]):
+            self.assertEqual(lab.main(["keys", "setup"], runner=FakeRunner([])), 1)
+        self.assertIn("in a terminal", err.getvalue())
+
+    def test_guide_says_what_is_set_up_here(self):
+        self.assertIn("not set up yet", self.show("--cli"))
+        self.write({"nodes": ["alpha", "beta"], "vm_user": "kim", "provision": ["claude"]})
+        text = self.show("--cli")
+        self.assertNotIn("not set up yet", text)
+        for part in ("alpha, beta", "kim", "claude"):
+            self.assertIn(part, text)
+        self.write({"nodes": [], "vm_user": "kim"})
+        lab.Machines().save({"id": "m", "name": "nas"})
+        self.assertIn("nas", self.show("--cli"))
+
+    def test_guide_works_with_a_broken_config(self):
+        self.write({"vm_cores": "many"})
+        self.assertIn('"vm_cores" must be', self.show("--cli"))
+        with open(self.path, "w") as f:
+            f.write("{nonsense")
+        text = self.show("--cli")
+        self.assertIn(self.path, text)
+        self.assertIn("## Set up", text)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,5 +1,8 @@
 # Agents
 
+This page is about agents that run on your VMs. For an agent on your own computer that should
+use `lab` for you, see `lab --cli` in the [README](../README.md#commands).
+
 `lab agent` runs Claude Code or Codex on a VM or machine, without you being connected.
 First turn on the `claude` or `codex` [login](provisioning.md#logins) and provision the
 VM or machine.
