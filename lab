@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""lab - lightweight CLI to manage Proxmox VMs across pve1/pve2/pve3 over SSH.
+"""lab - lightweight CLI to manage Proxmox VMs, and other Linux machines, over SSH.
 
 Single file, Python 3 stdlib only. The VMs themselves are the source of truth:
 labels live in Proxmox's native VM tags field, notes in the VM description,
@@ -9,17 +9,15 @@ the QEMU guest agent.
 Configuration (lowest to highest precedence):
   defaults -> ~/.config/lab/config.json -> LAB_* env vars -> CLI flags
 
-  {"nodes": ["pve1", "pve2", "pve3"], "ssh_user": null, "vm_user": "calvin",
-   "default_template": 9000, "default_node": "pve1", "connect_timeout": 2,
-   "ssh_pubkeys": ["~/.ssh/id_ed25519.pub"], "image_packages": ["git", ...],
-   "reserve_ram": "10G", "ram_ratio": 1, "cpu_ratio": 4, "disk_warn": 80, "disk_max": 90,
-   "domain": "lan", "share_codex": true}
+"lab init" asks for the basics and writes the file. DEFAULTS below lists every key:
+
+  {"nodes": ["pve1", "pve2"], "vm_user": "me", "domain": "lan"}
 
 "lab new" clones the newest image made by "lab image build" on the node, and
 falls back to default_template. Without --node it picks the node with the
 largest share of RAM left; default_node wins ties.
 
-  LAB_NODES=pve1,pve2   LAB_SSH_USER=root   LAB_VM_USER=calvin   LAB_CONFIG=/path/to/config.json
+  LAB_NODES=pve1,pve2   LAB_SSH_USER=root   LAB_VM_USER=me   LAB_CONFIG=/path/to/config.json
 
 ssh_user is optional. If unset, ssh is called as "ssh <node> ..." so that a
 "User root" entry in ~/.ssh/config is honoured. Set it (or pass --ssh-user root)
@@ -52,17 +50,24 @@ import uuid
 VERSION = "0.3.3"
 
 DEFAULTS = {
-    "nodes": ["pve1", "pve2", "pve3"],
-    "ssh_user": None,
-    "vm_user": "calvin",
+    "nodes": [],            # Proxmox nodes, by their own names
+    "ssh_user": None,       # for nodes; None leaves it to ~/.ssh/config
+    "vm_user": None,        # login user on VMs; None is the local username
     "default_template": 9000,
-    "default_node": "pve1",
+    "default_node": None,   # wins ties in placement
     "connect_timeout": 2,
     "ssh_pubkeys": ["~/.ssh/id_ed25519.pub"],
     "image_url": "https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img",
     "image_packages": ["qemu-guest-agent", "git", "gh", "curl", "jq", "ripgrep", "tmux", "unzip",
                        "xz-utils", "build-essential", "python3-venv", "docker.io", "rsync"],
     "node_major": 24,
+    # The size and network of new images, and so of new VMs.
+    "vm_cores": 4,
+    "vm_ram": "8G",
+    "vm_disk": "60G",
+    "bridge": "vmbr0",
+    "vlan": None,           # VLAN tag, 1-4094
+    "pool": "tank",         # the ZFS pool "lab bootstrap" makes or uses
     # Limits for running VMs on one node; --force overrides them.
     "reserve_ram": "10G",   # kept for Proxmox and its disk cache
     "ram_ratio": 1.0,       # promised RAM / RAM left after the reserve
@@ -70,8 +75,12 @@ DEFAULTS = {
     "disk_warn": 80,        # percent of the storage really in use
     "disk_max": 90,
     "share_codex": True,    # VMs share a Codex login; false gives each its own
-    "domain": "lan",        # what the router's DNS puts after each VM's name
+    "domain": "lan",        # what the router's DNS puts after each VM's name; None: use addresses
+    "provision": [],        # logins "lab provision" sets up, from PROVISION
+    "secret_store": "auto",
 }
+PROVISION = ("github", "claude", "codex")
+SECRET_STORES = ("auto", "keychain", "secret-tool", "file")
 
 IMAGE_TAG = "lab-image"      # templates made by "lab image build"
 MANAGED_TAG = "lab-managed"  # VMs set up by "lab provision"
@@ -97,36 +106,178 @@ def config_path():
     return os.environ.get("LAB_CONFIG") or os.path.expanduser("~/.config/lab/config.json")
 
 
-def load_config(path=None, env=None):
-    env = os.environ if env is None else env
-    cfg = dict(DEFAULTS)
-    cfg["nodes"] = list(DEFAULTS["nodes"])
-    path = path or config_path()
-    if os.path.exists(path):
-        try:
-            with open(path) as f:
-                data = json.load(f)
-        except (OSError, ValueError) as e:
-            raise LabError("could not read config %s: %s" % (path, e))
-        if not isinstance(data, dict):
-            raise LabError("config %s must be a JSON object" % path)
-        for k, v in data.items():
-            if k in DEFAULTS:
-                cfg[k] = v
-    if env.get("LAB_NODES"):
-        cfg["nodes"] = env["LAB_NODES"].split(",")
-    if env.get("LAB_SSH_USER") is not None:
-        cfg["ssh_user"] = env["LAB_SSH_USER"] or None
-    if env.get("LAB_VM_USER"):
-        cfg["vm_user"] = env["LAB_VM_USER"]
-    if isinstance(cfg["nodes"], str):
-        cfg["nodes"] = cfg["nodes"].split(",")
-    cfg["nodes"] = [str(n).strip() for n in cfg["nodes"] if str(n).strip()]
-    if not cfg["nodes"]:
-        raise LabError("no nodes configured")
-    if not cfg.get("ssh_user"):
-        cfg["ssh_user"] = None
+def want_whole(low, high=float("inf")):
+    def check(v):
+        n = int(v)
+        if isinstance(v, bool) or (isinstance(v, float) and n != v) or not low <= n <= high:
+            raise ValueError
+        return n
+    return check
+
+
+def want_number(ok):
+    def check(v):
+        n = float(v)
+        if isinstance(v, bool) or not (n < float("inf") and ok(n)):
+            raise ValueError
+        return n
+    return check
+
+
+def want_text(pattern, optional=False):
+    def check(v):
+        if optional and v in (None, ""):
+            return None
+        if not isinstance(v, str) or not re.fullmatch(pattern, v):
+            raise ValueError
+        return v
+    return check
+
+
+def want_texts(pattern):
+    item = want_text(pattern)
+
+    def check(v):
+        if not isinstance(v, list):
+            raise ValueError
+        return [item(x) for x in v]
+    return check
+
+
+def want_nodes(v):
+    if isinstance(v, str):
+        v = [x.strip() for x in v.split(",") if x.strip()]
+    return want_texts(HOST)(v)
+
+
+def want_size(low="1M"):
+    """At least this much. The value stays as written."""
+    def check(v):
+        if parse_size_mb(v) < parse_size_mb(low):
+            raise ValueError
+        return v
+    return check
+
+
+def want_disk(v):
+    # The image is grown to 12G before its packages go in, and disks cannot shrink.
+    if parse_size_mb(normalize_disk_size(v)) < parse_size_mb("12G"):
+        raise ValueError
+    return v
+
+
+def want_one_of(choices):
+    return lambda v: choices[choices.index(v)]
+
+
+def want_parts(v):
+    if not isinstance(v, list) or any(x not in PROVISION for x in v):
+        raise ValueError
+    return [x for x in PROVISION if x in v]
+
+
+def want_bool(v):
+    if not isinstance(v, bool):
+        raise ValueError
+    return v
+
+
+# These reach command lines, some of them in scripts that run as root on a node.
+HOST = r"[A-Za-z0-9_][A-Za-z0-9._:-]*"
+USER = r"[A-Za-z0-9_][A-Za-z0-9._-]*"
+LABEL = r"[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?"
+
+# key -> (check, what it must be). A check returns the value to use, or raises.
+CONFIG = {
+    "nodes": (want_nodes, "a list of node names"),
+    "ssh_user": (want_text(USER, optional=True), "a user name or null"),
+    "vm_user": (want_text(USER, optional=True), "a user name or null"),
+    "default_template": (want_whole(100), "a VMID, 100 or more"),
+    "default_node": (want_text(HOST, optional=True), "a node name or null"),
+    "connect_timeout": (want_whole(1), "a number of seconds, 1 or more"),
+    "ssh_pubkeys": (want_texts(r"[^\n]+"), "a list of public key files"),
+    "image_url": (want_text(r"[a-z][a-z0-9+.-]*://\S+"), "a URL"),
+    "image_packages": (want_texts(r"[A-Za-z0-9][A-Za-z0-9.+:=~_/*^-]*"), "a list of package names"),
+    "node_major": (want_whole(1), "a Node.js major version, such as 24"),
+    "vm_cores": (want_whole(1), "a number of cores, 1 or more"),
+    "vm_ram": (want_size("512M"), "a size of 512M or more, such as \"8G\""),
+    "vm_disk": (want_disk, "a size of 12G or more, such as \"60G\""),
+    "bridge": (want_text(r"[A-Za-z0-9][A-Za-z0-9._-]*"), "the name of a network bridge, such as vmbr0"),
+    "vlan": (lambda v: None if v is None else want_whole(1, 4094)(v), "a VLAN tag from 1 to 4094, or null"),
+    # What both ZFS and Proxmox accept as a name.
+    "pool": (want_text(r"[A-Za-z][A-Za-z0-9._-]*[A-Za-z0-9]"), "a name of letters, digits, dots, _ or -"),
+    "reserve_ram": (want_size(), "a size, such as \"10G\""),
+    "ram_ratio": (want_number(lambda n: n > 0), "a number above 0"),
+    "cpu_ratio": (want_number(lambda n: n > 0), "a number above 0"),
+    "disk_warn": (want_number(lambda n: n >= 0), "a percentage"),
+    "disk_max": (want_number(lambda n: n >= 0), "a percentage"),
+    "share_codex": (want_bool, "true or false"),
+    "domain": (want_text(r"%s(\.%s)*" % (LABEL, LABEL), optional=True), "a DNS domain, such as lan or home.arpa, or null"),
+    "provision": (want_parts, "a list with any of: " + ", ".join(PROVISION)),
+    "secret_store": (want_one_of(SECRET_STORES), "one of: " + ", ".join(SECRET_STORES)),
+}
+
+
+def checked(key, value, where):
+    """The value to use for a config key; where says who gave it, for the error."""
+    check, want = CONFIG[key]
+    try:
+        return check(value)
+    except (LabError, ValueError, TypeError, OverflowError):
+        raise LabError('%s: "%s" must be %s, not %s' % (where, key, want, json.dumps(value)))
+
+
+def read_config(path):
+    """What the config file says, unchecked."""
+    try:
+        with open(path) as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        raise LabError("could not read config %s: %s" % (path, e))
+    if not isinstance(data, dict):
+        raise LabError("config %s must be a JSON object" % path)
+    return data
+
+
+def warn_unknown_key(key, path):
+    import difflib  # only needed here
+    near = difflib.get_close_matches(key, DEFAULTS, 1)
+    eprint("lab: warning: config %s: unknown key '%s' is ignored%s" % (
+        path, key, "; did you mean %s?" % near[0] if near else ""))
+
+
+def load_config(path=None, env=None, flags=None, warn=True):
+    env, flags, path = os.environ if env is None else env, flags or {}, path or config_path()
+    cfg = {k: list(v) if isinstance(v, list) else v for k, v in DEFAULTS.items()}
+    for k, v in read_config(path).items():
+        if k in DEFAULTS:
+            cfg[k] = checked(k, v, "config " + path)
+        elif warn:
+            warn_unknown_key(k, path)
+    # An empty ssh_user means none; an empty value for the others means not given.
+    for k, name in (("nodes", "LAB_NODES"), ("ssh_user", "LAB_SSH_USER"), ("vm_user", "LAB_VM_USER")):
+        if env.get(name) or (k == "ssh_user" and name in env):
+            cfg[k] = checked(k, env[name], name)
+    for k, v in flags.items():
+        if v or (k == "ssh_user" and v is not None):
+            cfg[k] = checked(k, v, "--" + k.replace("_", "-"))
     return cfg
+
+
+def vm_user(cfg):
+    """The login user on VMs."""
+    user = cfg.get("vm_user")
+    if user:
+        return user
+    try:
+        return checked("vm_user", getpass.getuser(), "local username")
+    except (LabError, OSError, KeyError, ImportError):
+        raise LabError('your local username cannot be used on VMs; set "vm_user" with: lab init')
+
+
+NO_NODES = "no nodes configured; run: lab init"
 
 
 # --------------------------------------------------------------------------
@@ -161,8 +312,8 @@ class Runner:
     def route(self, node):
         """ssh options that find a node when its bare name means nothing here.
 
-        The home router knows "pve1"; through a VPN only "pve1.lan" may resolve, or
-        nothing at all. ~/.ssh/config has the last word when it gives an address. The
+        The home router knows "pve1"; through a VPN only its name with the domain may
+        resolve, or nothing at all. ~/.ssh/config has the last word when it gives an address. The
         host key is still checked under the node's own name, so a wrong address fails.
         """
         if node not in self._routes:
@@ -182,7 +333,8 @@ class Runner:
             return []
         if lookup(node):
             return []
-        found = lookup("%s.%s" % (node, self.cfg.get("domain") or "lan")) or self.last_address.get(node)
+        domain = self.cfg.get("domain")
+        found = (lookup("%s.%s" % (node, domain)) if domain else None) or self.last_address.get(node)
         if not found:
             return []
         return ["-o", "HostName=" + found] + ([] if "hostkeyalias" in ssh else ["-o", "HostKeyAlias=" + node])
@@ -242,7 +394,7 @@ class Runner:
                    "-o", "StrictHostKeyChecking=yes", "-o", "HostKeyAlias=lab-vm",
                    "-o", "UserKnownHostsFile=" + known, "-o", "GlobalKnownHostsFile=/dev/null",
                    "-o", "ForwardAgent=no"] + KEEPALIVE + (["-p", str(port)] if port else []) + [
-                   "%s@%s" % (user or self.cfg.get("vm_user") or "calvin", ip), command]
+                   "%s@%s" % (user or vm_user(self.cfg), ip), command]
             if self.verbose:
                 eprint("[lab] " + shlex.join(cmd))
             try:
@@ -741,8 +893,8 @@ EOF
     --run-command 'apt-get clean; cloud-init clean --logs; rm -f /etc/ssh/ssh_host_*' \
     --truncate /etc/machine-id
   printf '%s\n' "$PUBKEYS" > keys.pub
-  qm create "$VMID" --name "$NAME" --memory 8192 --cores 4 --cpu host --ostype l26 \
-    --net0 virtio,bridge=vmbr0 --scsihw virtio-scsi-single --serial0 socket --vga serial0 \
+  qm create "$VMID" --name "$NAME" --memory "$MEMORY" --cores "$CORES" --cpu host --ostype l26 \
+    --net0 "virtio,bridge=$BRIDGE${VLAN:+,tag=$VLAN}" --scsihw virtio-scsi-single --serial0 socket --vga serial0 \
     --agent enabled=1 --tags "$TAG" --description "$NOTE"
   created=1
   qm set "$VMID" --scsi0 "$STORAGE:0,import-from=$work/$file,discard=on,ssd=1"
@@ -759,7 +911,6 @@ main </dev/null
 # Bootstrap: a freshly installed Proxmox node
 # --------------------------------------------------------------------------
 
-POOL = "tank"
 # Changes nothing. One JSON value per line, so that Python makes the decisions.
 NODE_PROBE = r'''
 main() {
@@ -873,7 +1024,7 @@ new=$(ls /boot/vmlinuz-*-pve 2>/dev/null | sed 's/.*vmlinuz-//' | sort -V | tail
 '''
 
 
-def pool_disk(disks, wanted=None):
+def pool_disk(disks, wanted=None, pool=DEFAULTS["pool"]):
     '''The blank disk to make the pool on. lab never erases a disk.'''
     whole = [d for d in disks if d.get("type") == "disk" and not d.get("ro")
              and not re.match(r"(zd|loop|ram|zram|nbd|rbd|sr|fd)\d", d["name"])]
@@ -891,7 +1042,7 @@ def pool_disk(disks, wanted=None):
     blank = [d for d in blank if not d.get("rm") and d.get("tran") != "usb"]
     if len(blank) != 1:
         raise LabError("%s for the %s pool; the disks are:\n  %s%s" % (
-            "there is no blank disk" if not blank else "there is more than one blank disk", POOL, listed,
+            "there is no blank disk" if not blank else "there is more than one blank disk", pool, listed,
             "\nChoose one with --pool-disk" if blank else ""))
     return blank[0]
 
@@ -919,12 +1070,9 @@ class Room:
 
     def __init__(self, cfg, node, vms, status, containers, storages, storage):
         self.node = node
-        try:
-            self.reserve = parse_size_mb(cfg["reserve_ram"]) << 20
-            ram_ratio, cpu_ratio = float(cfg["ram_ratio"]), float(cfg["cpu_ratio"])
-            self.disk_warn, self.disk_max = float(cfg["disk_warn"]), float(cfg["disk_max"])
-        except (TypeError, ValueError):
-            raise LabError("ram_ratio, cpu_ratio, disk_warn and disk_max in the config must be numbers")
+        self.reserve = parse_size_mb(cfg["reserve_ram"]) << 20
+        ram_ratio, cpu_ratio = cfg["ram_ratio"], cfg["cpu_ratio"]
+        self.disk_warn, self.disk_max = cfg["disk_warn"], cfg["disk_max"]
         try:
             self.ram_total, self.ram_used = status["memory"]["total"], status["memory"]["used"]
             self.cpus, self.load = status["cpuinfo"]["cpus"], float(status["loadavg"][0])
@@ -2180,6 +2328,30 @@ def build_sr(src, arch="amd64"):
 # Commands
 # --------------------------------------------------------------------------
 
+INIT_QUESTIONS = [  # (config key, question, what no value means)
+    ("nodes", "Proxmox nodes, by their own names, such as pve1, pve2", "none, only other Linux machines"),
+    ("ssh_user", "SSH user for the nodes; lab needs root there", "what ~/.ssh/config says"),
+    ("vm_user", "Login user on VMs", "your local username"),
+    ("domain", "DNS domain that your router puts after the names of VMs, such as lan", "none, use IP addresses"),
+    ("provision", """
+Logins to copy to every VM you provision. Programs on a VM can use its logins as you.
+  github   adds the VM's SSH key to your GitHub account, and copies a GitHub token to the VM
+  claude   installs Claude Code, and copies your Claude tokens to the VM
+  codex    installs Codex, and copies a Codex login to the VM
+Which ones, separated by commas""", "none"),
+]
+
+
+def init_value(key, answer, where):
+    """The config value for an answer or option, where "none" and nothing mean no value."""
+    answer = answer.strip()
+    if answer.lower() in ("", "none"):
+        answer = None
+    if isinstance(DEFAULTS[key], list):
+        answer = [x for x in re.split(r"[,\s]+", answer or "") if x]
+    return checked(key, answer, where)
+
+
 class Lab:
     def __init__(self, cfg, runner=None, verbose=False):
         self.cfg = cfg
@@ -2226,6 +2398,8 @@ class Lab:
         if node is None and self.machines.get(target):
             raise LabError("%s is a machine, and this command works only with VMs%s" % (
                 target, "; to make lab forget it: lab machine rm %s" % target if self.command == "rm" else ""))
+        if not self.cfg["nodes"]:
+            raise LabError(NO_NODES if node else "no machine named '%s', and %s" % (target, NO_NODES))
         vms, status = self.inventory()
         if not vms and status and all(s is not None for s in status.values()):
             raise LabError("no Proxmox nodes reachable")
@@ -2241,6 +2415,10 @@ class Lab:
         """A machine, else a VM. A machine does not need Proxmox to be up."""
         return (self.machines.get(target) if node is None else None) or self.find(target, node)
 
+    def need_nodes(self):
+        if not self.cfg["nodes"]:
+            raise LabError(NO_NODES)
+
     def on(self, v, ip, key, command, data=b"", **kw):
         """Run a command on a VM or machine at a known place."""
         if is_machine(v):
@@ -2248,6 +2426,97 @@ class Lab:
             if command != "bash -s":  # the login shell may be fish
                 command = "bash -c " + posix_quote(command)
         return self.runner.vm(ip, key, command, data, **kw)
+
+    # ---- init ----
+    def cmd_init(self, a):
+        """Ask for the basics and write the config file. Only the file counts here, not LAB_*."""
+        path = config_path()
+        if not a.yes and not sys.stdin.isatty():
+            raise LabError("nothing was changed; in a script, give the options you need and --yes")
+        old, now = read_config(path), load_config(path, env={}, warn=False)
+        fresh, new = not os.path.exists(path), dict(now)
+        if not a.yes:
+            print("Press Enter for the value in [brackets]. Type none for no value.\n")
+        try:
+            for key, question, blank in INIT_QUESTIONS:
+                given = getattr(a, key)
+                if given is not None:
+                    new[key] = init_value(key, given, "--" + key.replace("_", "-"))
+                elif not a.yes:
+                    # Not every router has a DNS domain, so a new user has to name it.
+                    new[key] = self.ask(key, question, blank, None if fresh and key == "domain" else now[key])
+            data = dict(old)
+            for key, _, _ in INIT_QUESTIONS:
+                if new[key] != now[key]:
+                    data.pop(key, None)
+                    if new[key] != DEFAULTS[key]:
+                        data[key] = new[key]
+            self.cfg.update(new)  # so that the check logs in the new way
+            self.check_nodes()
+            if new["default_node"] and new["default_node"] not in new["nodes"]:
+                eprint("lab: warning: default_node is %s, which is not one of the nodes; change it in %s" % (
+                    new["default_node"], path))
+            print("\n%s\n%s" % (path, json.dumps(data, indent=2)))
+            if not fresh and data == old:
+                print("nothing to change")
+                return 0
+            if not fresh and not a.yes and input("Replace the file with this? [y/N] ").strip().lower() not in ("y", "yes"):
+                print("aborted")
+                return 1
+        except EOFError:
+            print("\naborted")
+            return 1
+        try:
+            # The file may be a link into a folder of dotfiles.
+            write_private(os.path.realpath(path), json.dumps(data, indent=2) + "\n")
+        except OSError as e:
+            raise LabError("could not write %s: %s" % (path, e))
+        steps = ["lab keys setup"] * bool(new["provision"]) + (
+            ["lab image build", "lab new <name>"] if new["nodes"] else ["lab machine add <name> user@host"])
+        print("saved\nnext: " + ", then: ".join(steps))
+        return 0
+
+    def ask(self, key, question, blank, default):
+        shown = ", ".join(default) if isinstance(default, list) else default
+        if key == "vm_user" and not shown:
+            with contextlib.suppress(LabError):
+                shown = vm_user({})
+        intro, _, question = question.rpartition("\n")
+        if intro:
+            print(intro)
+        while True:
+            answer = input("%s [%s]: " % (question, shown or blank)).strip()
+            try:
+                value = init_value(key, answer, "your answer") if answer else default
+                if key == "vm_user" and not value:
+                    vm_user({})  # the local username has to be usable
+                return value
+            except LabError as e:
+                print(e)
+
+    def check_nodes(self):
+        """Say whether lab can use each node."""
+        nodes = self.cfg["nodes"]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(nodes))) as ex:
+            for node, said in zip(nodes, ex.map(self.check_node, nodes)):
+                print("%s: %s" % (node, said))
+
+    def check_node(self, node):
+        try:
+            rc, out, err = self.runner.run(node, "id -u; hostname -s; pveversion", timeout=30)
+        except LabError as e:
+            return str(e)
+        lines = out.splitlines()
+        if rc == 255 or len(lines) < 2:
+            return "could not log in (%s). See what is wrong with: ssh %s" % (
+                (err.strip().splitlines() or ["exit %s" % rc])[-1], self.runner.target(node))
+        if len(lines) < 3 or rc != 0:
+            return "answers, but does not run Proxmox VE; for other Linux computers use: lab machine add"
+        if lines[1] != node:
+            return "answers, but calls itself %s; lab needs a node's own name" % lines[1]
+        if lines[0] != "0":
+            return "answers, but not as root; set the SSH user to root, or 'User root' for it in ~/.ssh/config"
+        return "ok, Proxmox %s" % (lines[2].split("/") + ["?"])[1]
 
     # ---- machine ----
     def cmd_machine(self, a):
@@ -2421,6 +2690,9 @@ class Lab:
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
             probing = ex.submit(self.probed, machines)
             if a.type != "machine":
+                if not self.cfg["nodes"] and (a.node or a.type or not self.machines.all()):
+                    raise LabError(NO_NODES + ("" if a.node or a.type else
+                                               ", or add another Linux machine: lab machine add <name> user@host"))
                 vms, status = self.inventory()
                 if status and all(s is not None for s in status.values()) and not machines:
                     return 2
@@ -2694,6 +2966,7 @@ class Lab:
         return best[2]
 
     def cmd_nodes(self, a):
+        self.need_nodes()
         vms, status = self.inventory()
         up = [n for n in self.cfg["nodes"] if status.get(n) is None]
         up += sorted({v["node"] for v in vms if v.get("node")} - set(self.cfg["nodes"]))
@@ -2730,6 +3003,7 @@ class Lab:
 
     def create(self, a):
         """Clone, configure and start a VM: (node, vmid, tags)."""
+        self.need_nodes()
         vms, status = self.inventory()
         if status and all(s is not None for s in status.values()):
             raise LabError("no Proxmox nodes reachable")
@@ -2814,7 +3088,7 @@ class Lab:
         ips = wait_for_ip(self.runner, node, vmid, timeout=a.wait)
         if ips:
             print("%s is up at %s" % (a.name, ips[0]))
-            print("ssh %s@%s" % (self.cfg.get("vm_user") or "calvin", ips[0]))
+            print("ssh %s@%s" % (self.vm_user(), ips[0]))
             if not a.no_provision:
                 v = {"name": a.name, "node": node, "vmid": vmid, "status": "running", "tags": ";".join(new_tags)}
                 rc = self.provision(v, a.sr_from, a.codex)
@@ -2906,6 +3180,7 @@ class Lab:
         if a.action == "ls":
             a.all, a.tag, a.ips, a.json, a.type = True, [IMAGE_TAG], False, False, "template"
             return self.cmd_ls(a)
+        self.need_nodes()
         vms, status = self.inventory()
         node = a.node or self.cfg.get("default_node") or self.cfg["nodes"][0]
         if status.get(node, "not in the configured nodes") is not None:
@@ -2931,16 +3206,18 @@ class Lab:
             raise LabError("ssh_pubkeys must list public key files")
         return pubkeys
 
-    def build_image(self, node, vmid, storage=None, disk="60G"):
+    def build_image(self, node, vmid, storage=None, disk=None):
         pubkeys = self.public_keys()
         storage = pick_storage(remote_json(self.runner, node, [
             "pvesh", "get", "/nodes/%s/storage" % node, "--output-format", "json"]) or [], storage)
         name = "lab-" + time.strftime("%Y%m%d-%H%M%S")
         eprint("building %s (%s) on %s, storage %s; this takes several minutes..." % (name, vmid, node, storage))
         rc = self.runner.script(node, script_with(
-            IMAGE_SCRIPT, VMID=vmid, NAME=name, STORAGE=storage, DISK=normalize_disk_size(disk),
+            IMAGE_SCRIPT, VMID=vmid, NAME=name, STORAGE=storage, DISK=normalize_disk_size(disk or self.cfg["vm_disk"]),
+            CORES=self.cfg["vm_cores"], MEMORY=parse_size_mb(self.cfg["vm_ram"]),
+            BRIDGE=self.cfg["bridge"], VLAN=self.cfg["vlan"] or "",
             IMAGE_URL=self.cfg["image_url"], PACKAGES=",".join(self.cfg["image_packages"]),
-            NODE_MAJOR=int(self.cfg["node_major"]), CIUSER=self.cfg.get("vm_user") or "calvin",
+            NODE_MAJOR=int(self.cfg["node_major"]), CIUSER=self.vm_user(),
             PUBKEYS="\n".join(pubkeys), TAG=IMAGE_TAG, NOTE="Built by lab from " + self.cfg["image_url"]))
         if rc != 0:
             raise LabError("image build failed on %s (exit %s); see the output above" % (node, rc))
@@ -2948,7 +3225,8 @@ class Lab:
 
     # ---- bootstrap ----
     def cmd_bootstrap(self, a):
-        node = a.node
+        self.need_nodes()
+        node, pool = a.node, self.cfg["pool"]
         if node not in self.cfg["nodes"]:
             raise LabError("%s is not one of the configured nodes (%s); add it to \"nodes\" in %s" % (
                 node, ", ".join(self.cfg["nodes"]), config_path()))
@@ -2968,12 +3246,12 @@ class Lab:
 
         # Decide everything, then ask once, before changing anything.
         disk, todo = None, []
-        if POOL not in info["storages"]:
-            if POOL not in info["pools"]:
-                disk = pool_disk(info["disks"], a.pool_disk)
-                todo.append("make the ZFS pool %s on %s" % (POOL, describe_disk(disk)))
+        if pool not in info["storages"]:
+            if pool not in info["pools"]:
+                disk = pool_disk(info["disks"], a.pool_disk, pool)
+                todo.append("make the ZFS pool %s on %s" % (pool, describe_disk(disk)))
             else:
-                todo.append("let Proxmox use the ZFS pool %s that is already there" % POOL)
+                todo.append("let Proxmox use the ZFS pool %s that is already there" % pool)
         todo += ["turn off the enterprise repositories and use no-subscription", "upgrade every package"]
         if not image:
             todo.append("build the VM image %d (Ubuntu, with lab's packages)" % vmid)
@@ -2993,8 +3271,8 @@ class Lab:
             eprint("== %s: %s" % (node, label))
             if self.runner.script(node, script_with(script, **env)) != 0:
                 raise LabError("%s: %s failed; see the output above. It is safe to run this again" % (node, label))
-        if POOL not in info["storages"]:
-            step("ZFS pool", NODE_POOL, POOL=POOL, NODE=node, DISK=disk["path"] if disk else "",
+        if pool not in info["storages"]:
+            step("ZFS pool", NODE_POOL, POOL=pool, NODE=node, DISK=disk["path"] if disk else "",
                  SERIAL=(disk.get("serial") or "").strip() if disk else "")
         step("repositories", NODE_REPOS, CODENAME=info["codename"])
         step("upgrade", NODE_UPGRADE)
@@ -3023,7 +3301,7 @@ class Lab:
                 break
         if not key:
             raise LabError("no SSH server answered at %s%s" % (
-                host, "" if a.address else "; if that name is unknown, give the address: lab bootstrap %s 192.168.8.x" % node))
+                host, "" if a.address else "; if that name is unknown, give the address: lab bootstrap %s <address>" % node))
         shown = fingerprint(key)
         if known and key not in known:
             raise LabError("%s shows a different host key (%s) than the one this Mac trusts; if you reinstalled it, "
@@ -3357,6 +3635,7 @@ class Lab:
             if rc != 0:
                 raise LabError("%s: %s failed (exit %s): %s" % (v.get("name"), what, rc, (err or out).strip()[-2000:]))
             return out
+        run.address = ip
         return run
 
     def install_sr(self, run, sr_from):
@@ -3462,10 +3741,11 @@ class Lab:
         return best
 
     def dns_name(self, v):
-        return "%s.%s" % (v["name"].split(".")[0].lower(), self.cfg["domain"])
+        """The name the router's DNS should know a VM by, or None without a domain."""
+        return "%s.%s" % (v["name"].split(".")[0].lower(), self.cfg["domain"]) if self.cfg["domain"] else None
 
     def give_skill(self, v, run):
-        host, tailnet = self.dns_name(v), False
+        host, tailnet = self.dns_name(v) or run.address, False
         if is_machine(v):
             name = run("tailnet name", "bash -s", VM_PATH + TAILNET_NAME).strip()
             host, tailnet = name or v["address"], bool(name)
@@ -3568,7 +3848,8 @@ class Lab:
         if self.keys.granted(self.uuid(v)):
             step("sending secrets", lambda: self.push_secrets(v, run=run))
         host = self.dns_name(v)
-        step("naming it %s" % host, lambda: run("DNS name", "bash -s", script_with(REGISTER_NAME, HOST=host)))
+        if host:
+            step("naming it %s" % host, lambda: run("DNS name", "bash -s", script_with(REGISTER_NAME, HOST=host)))
         step("teaching the agents about this VM", lambda: self.give_skill(v, run))
         step("checking sr accounts", lambda: run("sr", "bash -s", SR_TIDY))
         tags = vm_tags(v)
@@ -3944,7 +4225,7 @@ class Lab:
         os.execvp("ssh", argv)
 
     def vm_user(self):
-        return self.cfg.get("vm_user") or "calvin"
+        return vm_user(self.cfg)
 
     def user(self, v):
         return v["user"] if is_machine(v) else self.vm_user()
@@ -4320,7 +4601,7 @@ class Lab:
 def build_parser():
     p = argparse.ArgumentParser(
         prog="lab",
-        description="Manage Proxmox VMs across pve1/pve2/pve3, and other Linux machines, over SSH. "
+        description="Manage Proxmox VMs, and other Linux machines, over SSH. "
                     "Tags and notes of VMs are stored in Proxmox; those of machines on this Mac.",
         epilog="Targets may be a VMID (101) or the name of a VM or machine (claude-1, case-insensitive). "
                "Nodes are reached as 'ssh <node>'; set 'User root' for them in ~/.ssh/config, "
@@ -4334,6 +4615,18 @@ def build_parser():
 
     def target_opts(sp):
         sp.add_argument("--node", help="restrict target lookup to this node")
+
+    s = sub.add_parser("init", help="answer a few questions and write the config file; run it again to change it",
+                       description="Asks for the nodes, users, DNS domain and logins, checks the nodes over SSH and "
+                                   "writes the config file. An option answers its question; with --yes nothing is "
+                                   "asked, and what you do not give stays as it is. \"none\" means no value.")
+    # Also accepted before the command, like everywhere.
+    s.add_argument("--nodes", default=argparse.SUPPRESS, help="comma-separated Proxmox nodes")
+    s.add_argument("--ssh-user", default=argparse.SUPPRESS, help="SSH user for the nodes")
+    s.add_argument("--vm-user", help="login user on VMs")
+    s.add_argument("--domain", help="DNS domain of VM names, such as lan")
+    s.add_argument("--provision", metavar="LOGINS", help="logins for VMs, from: " + ",".join(PROVISION))
+    s.add_argument("--yes", action="store_true", help="do not ask anything")
 
     s = sub.add_parser("ls", help="list VMs and machines")
     s.add_argument("--type", choices=["vm", "machine", "template"], help="only this type")
@@ -4403,10 +4696,10 @@ def build_parser():
     s.add_argument("--node", help="node to build on (default: default_node)")
     s.add_argument("--vmid", type=int, help="VMID to use (default: next free from 9001)")
     s.add_argument("--storage", help="Proxmox storage (default: chosen automatically)")
-    s.add_argument("--disk", default="60G", help="disk size (default 60G)")
+    s.add_argument("--disk", help="disk size (default: vm_disk in the config, 60G)")
 
     s = sub.add_parser("bootstrap", help="set up a freshly installed Proxmox node; safe to run again",
-                       description="Gives this Mac SSH access to the node, makes the ZFS pool tank on its blank disk, "
+                       description="Gives this Mac SSH access to the node, makes a ZFS pool on its blank disk, "
                                    "switches to the no-subscription repository, upgrades every package and builds "
                                    "the VM image. Shows the plan and asks first. It never erases a disk.")
     s.add_argument("node")
@@ -4443,7 +4736,7 @@ def build_parser():
     s = sub.add_parser("ssh", help="ssh into a VM, machine or node; remote command goes after --")
     s.add_argument("target")
     target_opts(s)
-    s.add_argument("--user", help="VM login user (default vm_user, calvin)")
+    s.add_argument("--user", help="VM login user (default: vm_user in the config)")
     s.add_argument("cmd", nargs="*", help="remote command (put it after --)")
 
     s = sub.add_parser("agent", help="run claude or codex sessions on a VM or machine: start | ls | events | send | ...",
@@ -4636,7 +4929,7 @@ REMOTE_COMMANDS = [("claude", "Claude Code, through sr"), ("codex", "Codex, thro
                    ("gh", "GitHub CLI"), ("git", ""), ("docker", ""), ("tmux", ""), ("lab-run", "use granted secrets")]
 CODEX_HELP = {"shared": "the login other VMs use", "own": "a login only for this one"}
 # Values only the user can know.
-FREE_TEXT = {"ssh_user", "vmid", "name", "note", "wait", "user", "text", "desc",
+FREE_TEXT = {"ssh_user", "vm_user", "domain", "vmid", "name", "note", "wait", "user", "text", "desc",
              "address", "port", "fingerprint", "dir", "worktree", "base", "since", "pool_disk"}
 
 LIST_DIR = r"""
@@ -4748,7 +5041,7 @@ class Completer:
 
     def vms(self):
         path, nodes = self.lab.cache, self.lab.cfg["nodes"]
-        if not path:
+        if not path or not nodes:
             return self.lab.all_vms()
         try:
             with open(path) as f:
@@ -4824,6 +5117,9 @@ class Completer:
 
     def any_nodes(self, cur):
         return self.comma(cur, self.nodes())
+
+    def init_provision(self, cur):
+        return self.comma(cur, [(p, PROVIDER_HELP[p]) for p in PROVISION])
 
     def any_tag(self, cur):
         return self.tags()
@@ -4914,7 +5210,9 @@ class Completer:
                 for v in self.vms() if v.get("template") and self.opts.get("node") in (None, v.get("node"))]
 
     def image_storage(self, cur):
-        node = self.opts.get("node") or self.lab.cfg.get("default_node")
+        node = self.opts.get("node") or self.lab.cfg.get("default_node") or next(iter(self.lab.cfg["nodes"]), None)
+        if not node:
+            return []
         data = remote_json(self.lab.runner, node, ["pvesh", "get", "/nodes/%s/storage" % node,
                                                    "--output-format", "json"]) or []
         return [(s["storage"], "%s, %s free" % (s.get("type"), human_bytes(s.get("avail")))) for s in data
@@ -5074,11 +5372,8 @@ def main(argv=None, runner=None):
         a.cmd = cmd
 
     try:
-        cfg = load_config()
-        if a.nodes:
-            cfg["nodes"] = [n.strip() for n in a.nodes.split(",") if n.strip()]
-        if a.ssh_user is not None:
-            cfg["ssh_user"] = a.ssh_user or None
+        # init takes "none" and checks its own options.
+        cfg = load_config(flags={} if a.command == "init" else {"nodes": a.nodes, "ssh_user": a.ssh_user})
         lab = Lab(cfg, runner=runner, verbose=a.verbose)
         lab.cache = cache_path() if runner is None else None
         if runner is None:

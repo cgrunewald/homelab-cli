@@ -47,7 +47,7 @@ class FakeRunner:
         if "network-get-interfaces" in s:
             addr = lambda ip: [{"ip-address-type": "ipv4", "ip-address": ip}]
             return 0, json.dumps([{"name": "docker0", "ip-addresses": addr("172.17.0.1")},
-                                  {"name": "eth0", "ip-addresses": addr("192.168.8.50")}]), ""
+                                  {"name": "eth0", "ip-addresses": addr("192.0.2.50")}]), ""
         if s.startswith("pvesh get /nodes/") and "/config" in s:
             return 0, json.dumps({"smbios1": "uuid=" + self.uuid, "cores": 4, "memory": "8192",
                                   "scsi0": "tank:vm-100-disk-0,discard=on,size=60G,ssd=1"}), ""
@@ -68,7 +68,7 @@ class FakeRunner:
         return []
 
     def address(self, node):
-        return "192.168.8.11"
+        return "192.0.2.11"
 
     def script(self, node, script, timeout=0):
         self.scripts.append((node, script))
@@ -117,8 +117,8 @@ class Base(unittest.TestCase):
             f.write("ssh-ed25519 MAC me\n")
         self.gh_keys, self.gh_calls = [], []
 
-    def make(self, vms):
-        cfg = dict(lab.DEFAULTS, nodes=["pve1", "pve2"], ssh_pubkeys=[self.pub])
+    def make(self, vms, **settings):
+        cfg = dict(lab.DEFAULTS, nodes=["pve1", "pve2"], vm_user="me", ssh_pubkeys=[self.pub], **settings)
         l = lab.Lab(cfg, runner=FakeRunner(vms))
         self.chain = FakeKeychain()
         l.keys = lab.Keys(os.path.join(self.dir, "keys"), run=self.chain)
@@ -143,6 +143,434 @@ class Base(unittest.TestCase):
         self.out, self.err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(self.out), contextlib.redirect_stderr(self.err):
             return getattr(l, "cmd_" + a.command)(a) or 0
+
+
+class ConfigTest(Base):
+    # A config file written when these were the defaults; it must keep meaning the same.
+    OLD = {"nodes": ["pve1", "pve2", "pve3"], "ssh_user": None, "vm_user": "me", "default_template": 9000,
+           "default_node": "pve1", "connect_timeout": 2, "ssh_pubkeys": ["~/.ssh/id_ed25519.pub"],
+           "image_url": "https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img",
+           "image_packages": ["qemu-guest-agent", "git", "gh", "curl", "jq", "ripgrep", "tmux", "unzip", "xz-utils",
+                              "build-essential", "python3-venv", "docker.io", "rsync"],
+           "node_major": 24, "reserve_ram": "10G", "ram_ratio": 1, "cpu_ratio": 4, "disk_warn": 80, "disk_max": 90,
+           "share_codex": True, "domain": "lan"}
+
+    def setUp(self):
+        super().setUp()
+        self.path = os.path.join(self.dir, "lab", "config.json")
+        for p in (mock.patch.dict(os.environ, {"LAB_CONFIG": self.path, "HOME": self.dir}),
+                  mock.patch.object(lab.getpass, "getuser", return_value="local")):
+            p.start()
+            self.addCleanup(p.stop)
+        for k in ("LAB_NODES", "LAB_SSH_USER", "LAB_VM_USER"):
+            os.environ.pop(k, None)
+
+    def write(self, data):
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        with open(self.path, "w") as f:
+            f.write(data if isinstance(data, str) else json.dumps(data))
+
+    def read(self):
+        with open(self.path) as f:
+            return json.load(f)
+
+    def load(self, data=None, env=None, flags=None):
+        if data is not None:
+            self.write(data)
+        self.err = io.StringIO()
+        with contextlib.redirect_stderr(self.err):
+            return lab.load_config(env=env or {}, flags=flags)
+
+    def main(self, *argv, vms=(), machines=()):
+        """The whole program, with a fake runner."""
+        self.runner = getattr(self, "runner", None) or FakeRunner(list(vms))
+        if machines:
+            lab.write_private(os.path.join(os.path.dirname(self.path), "machines.json"), json.dumps(list(machines)))
+        self.out, self.err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(self.out), contextlib.redirect_stderr(self.err):
+            return lab.main(list(argv), runner=self.runner)
+
+
+class SettingsTest(ConfigTest):
+    def test_defaults_name_nobody(self):
+        cfg = self.load()
+        self.assertEqual(cfg, lab.DEFAULTS)
+        want = {"nodes": [], "ssh_user": None, "vm_user": None, "default_node": None, "default_template": 9000,
+                "pool": "tank", "bridge": "vmbr0", "vlan": None, "vm_cores": 4, "vm_ram": "8G", "vm_disk": "60G",
+                "domain": "lan", "provision": [], "secret_store": "auto"}
+        self.assertEqual({k: cfg[k] for k in want}, want)
+        self.assertEqual(lab.vm_user(cfg), "local")
+        cfg["nodes"].append("x")
+        self.assertEqual(lab.DEFAULTS["nodes"], [])
+
+    def test_old_file_means_the_same(self):
+        cfg = self.load(self.OLD)
+        self.assertEqual({k: cfg[k] for k in self.OLD}, self.OLD)
+        self.assertEqual(self.err.getvalue(), "")
+        self.assertEqual(lab.vm_user(cfg), "me")
+
+    def test_every_key_can_be_set(self):
+        for key, value in dict(self.OLD, pool="fast.pool-1", bridge="vmbr1.20", vlan=4094, vm_cores=2, vm_ram="2048M",
+                               vm_disk="100G", provision=["github", "codex"], secret_store="file",
+                               ssh_user="root", ssh_pubkeys=["~/k.pub"], image_packages=["git"], node_major=22,
+                               reserve_ram="4G", share_codex=False, default_node="pve2", domain="home.arpa").items():
+            with self.subTest(key):
+                self.assertEqual(self.load({key: value})[key], value)
+        self.assertEqual(set(lab.CONFIG), set(lab.DEFAULTS))
+
+    def test_old_spellings_still_work(self):
+        self.assertEqual(self.load({"nodes": "pve1, pve2"})["nodes"], ["pve1", "pve2"])
+        self.assertEqual(self.load({"ram_ratio": "1.5", "node_major": "22"})["ram_ratio"], 1.5)
+        cfg = self.load({"ssh_user": "", "vm_user": "", "default_node": "", "domain": ""})
+        self.assertEqual([cfg[k] for k in ("ssh_user", "vm_user", "default_node", "domain")], [None] * 4)
+
+    def test_precedence(self):
+        env = {"LAB_NODES": "b,c", "LAB_SSH_USER": "envroot", "LAB_VM_USER": "envme"}
+        file = {"nodes": ["a"], "ssh_user": "fileroot", "vm_user": "fileme"}
+        get = lambda cfg: (cfg["nodes"], cfg["ssh_user"], cfg["vm_user"])
+        self.assertEqual(get(self.load(file)), (["a"], "fileroot", "fileme"))
+        self.assertEqual(get(self.load(file, env)), (["b", "c"], "envroot", "envme"))
+        self.assertEqual(get(self.load(file, env, {"nodes": "d", "ssh_user": "flag"})), (["d"], "flag", "envme"))
+        self.assertIsNone(self.load(file, dict(env, LAB_SSH_USER=""))["ssh_user"])
+        self.assertIsNone(self.load(file, env, {"ssh_user": ""})["ssh_user"])
+        self.assertEqual(get(self.load(file, {}, {"nodes": None, "ssh_user": None})), (["a"], "fileroot", "fileme"))
+
+    def test_unknown_key_warns_once(self):
+        cfg = self.load({"defualt_node": "pve1", "zzz": 1, "nodes": ["pve1"]})
+        said = self.err.getvalue().splitlines()
+        self.assertEqual(len(said), 2)
+        self.assertIn("'defualt_node'", said[0])
+        self.assertIn("default_node", said[0].replace("defualt_node", ""))
+        self.assertIn(self.path, said[0])
+        self.assertIn("'zzz'", said[1])
+        self.assertNotIn("did you mean", said[1])
+        self.assertNotIn("zzz", cfg)
+        self.assertEqual(self.main("keys"), 0)
+        self.assertEqual(self.err.getvalue().count("defualt_node"), 1)
+
+    def test_completion_never_warns(self):
+        self.write({"nodes": ["pve1"], "zzz": 1})
+        self.assertEqual(self.main("__complete", "fish", "ls", "--node", ""), 0)
+        self.assertIn("pve1", self.out.getvalue())
+        self.assertEqual(self.err.getvalue(), "")
+
+    def test_wrong_values(self):
+        bad = {"nodes": [5, ["a b"], ["-oProxyCommand=x"], ["pve1\n"], {}, [1]], "ssh_user": ["-x", 1, "a b"],
+               "vm_user": ["a;b", True, "-x"], "default_node": [1, "-x"], "default_template": ["x", 99, True, 9000.5, None],
+               "pool": ["", "a b", "-f", "$(x)", "tank\n", None, "a/b", 5], "bridge": ["", "vmbr0,tag=1", "-x", None],
+               "vlan": [0, 4095, "x", True, 1.5], "vm_cores": [0, "x", None, True], "vm_ram": ["8", "x", None, True, 0],
+               "vm_disk": ["x", "1G", None, "60G;id"], "domain": [".lan", "a b", 5, "lan."],
+               "provision": ["github", ["gitlab"], [["github"]], None], "secret_store": ["vault", None, []],
+               "connect_timeout": [0, "x"], "ssh_pubkeys": ["a.pub", [1]], "image_url": ["", "-o x", 5],
+               "image_packages": ["git", ["a b"], ["--x"]], "node_major": [0, "x"], "reserve_ram": ["x", None],
+               "ram_ratio": [0, "x", True], "cpu_ratio": [None, -1], "disk_warn": ["x", -1], "disk_max": [[]],
+               "share_codex": ["yes", 1]}
+        self.assertEqual(set(bad), set(lab.DEFAULTS))
+        for key, values in bad.items():
+            for value in values:
+                with self.subTest(key=key, value=value), self.assertRaises(lab.LabError) as e:
+                    self.load({key: value})
+                self.assertIn('"%s"' % key, str(e.exception))
+                self.assertIn(self.path, str(e.exception))
+        with self.assertRaisesRegex(lab.LabError, "disk_max"):
+            self.load('{"disk_max": NaN}')
+        with self.assertRaisesRegex(lab.LabError, "LAB_VM_USER"):
+            self.load({}, {"LAB_VM_USER": "a b"})
+        with self.assertRaisesRegex(lab.LabError, "--nodes"):
+            self.load({}, {}, {"nodes": "-x"})
+        for text in ("[]", "{"):
+            with self.assertRaisesRegex(lab.LabError, "config"):
+                self.load(text)
+        self.assertEqual(self.main("ls"), 1)
+        self.assertTrue(self.err.getvalue().startswith("lab: "))
+
+    def test_local_user_that_cannot_be_a_vm_user(self):
+        for kw in ({"return_value": "Some One"}, {"side_effect": KeyError("uid")}, {"side_effect": OSError()}):
+            with mock.patch.object(lab.getpass, "getuser", **kw), self.assertRaisesRegex(lab.LabError, "vm_user"):
+                lab.vm_user({"vm_user": None})
+
+    def test_help_and_errors_name_nobody(self):
+        texts = [lab.build_parser().format_help()]
+        sub = next(x for x in lab.build_parser()._actions if isinstance(x, lab.argparse._SubParsersAction))
+        texts += [sp.format_help() for sp in sub.choices.values()]
+        self.assertNotRegex("".join(texts), r"pve\d")
+
+
+class NoNodesTest(ConfigTest):
+    BOX = {"id": "box-id", "name": "box", "type": "machine", "address": "192.0.2.9", "user": "me", "port": 22,
+           "host_key": "ssh-ed25519 AAAA", "tags": "", "note": "", "added": []}
+
+    def test_commands_that_need_a_node_say_what_to_do(self):
+        for argv in (["ls"], ["load"], ["ls", "--type", "vm"], ["ls", "--node", "pve1"], ["nodes"], ["new", "x"],
+                     ["new", "x", "--node", "pve1"], ["image", "build"], ["image", "ls"], ["bootstrap", "pve1"],
+                     ["info", "x"], ["ssh", "x"], ["run", "x", "--", "true"], ["start", "x"], ["stop", "x"], ["rm", "x"],
+                     ["resize", "x", "--cores", "2"], ["reboot", "x"], ["snap", "x"], ["tag", "x"], ["note", "x"],
+                     ["provision", "x"], ["cp", "x:a", "b"], ["desktop", "x"], ["info", "x", "--node", "pve1"]):
+            with self.subTest(argv):
+                self.assertEqual(self.main(*argv), 1)
+                self.assertIn("no nodes configured; run: lab init", self.err.getvalue())
+        self.assertEqual(self.runner.calls + self.runner.scripts, [])
+
+    def test_machines_work_alone(self):
+        self.assertEqual(self.main("ls", machines=[self.BOX]), 0)
+        self.assertIn("box", self.out.getvalue())
+        self.assertEqual(self.err.getvalue(), "")
+        for argv in (["machine", "ls"], ["load"], ["ls", "--json"], ["info", "box"], ["tag", "box", "+x"], ["agent", "ls"],
+                     ["upgrade", "--all"], ["keys"], ["secrets"]):
+            with self.subTest(argv):
+                self.main(*argv)
+                self.assertNotIn("no nodes", self.err.getvalue())
+        with mock.patch.object(lab.os, "execvp") as ssh:
+            self.main("ssh", "box")
+        self.assertIn("me@192.0.2.9", ssh.call_args[0][1])
+        with mock.patch.object(lab.subprocess, "run", return_value=types.SimpleNamespace(returncode=0)) as run:
+            self.assertEqual(self.main("run", "box", "--", "true"), 0)
+        self.assertIn("me@192.0.2.9", run.call_args[0][0])
+        self.assertEqual(self.main("ls", "--type", "vm"), 1)
+        self.assertEqual(self.main("ssh", "bxo"), 1)
+        self.assertIn("no machine named 'bxo'", self.err.getvalue())
+
+    def test_completion(self):
+        for words in ([""], ["ssh", ""], ["ls", "--node", ""], ["new", "x", "--template", ""], ["ls", "--tag", ""],
+                      ["image", "build", "--storage", ""], ["info", ""], ["cp", ""], ["init", "--provision", ""]):
+            with self.subTest(words):
+                self.assertEqual(self.main("__complete", "bash", *words, machines=[self.BOX]), 0)
+        self.assertEqual(self.main("__complete", "bash", "ssh", ""), 0)
+        self.assertIn("box", self.out.getvalue())
+        self.assertEqual(self.runner.calls, [])
+
+    def test_storage_completion_without_a_default_node(self):
+        self.write({"nodes": ["pve2"]})
+        self.main("__complete", "bash", "image", "build", "--storage", "")
+        self.assertIn("tank", self.out.getvalue())
+        self.assertEqual({n for n, _ in self.runner.calls}, {"pve2"})
+
+
+class InitTest(ConfigTest):
+    OK = "0\n%s\npve-manager/9.1.1/abc (running kernel: 6.17)\n"
+
+    def setUp(self):
+        super().setUp()
+        self.runner = FakeRunner([])
+        self.answers = {}
+        self.asked = []
+        self.runner.run = lambda node, argv, **kw: self.answers.get(node, (0, self.OK % node, ""))
+
+    def init(self, *argv, typed=None):
+        """typed: answers in order; None means there is no terminal."""
+        left = list(typed or [])
+
+        def answer(prompt=""):
+            self.asked.append(prompt)
+            if not left:
+                raise EOFError
+            return left.pop(0)
+        with mock.patch("sys.stdin", mock.Mock(isatty=lambda: typed is not None)), \
+                mock.patch("builtins.input", answer):
+            rc = self.main("init", *argv)
+        self.assertEqual(left, [])
+        return rc
+
+    def test_fresh(self):
+        self.assertEqual(self.init(typed=["pve1, pve2", "", "", "", ""]), 0, self.err.getvalue())
+        self.assertEqual(self.read(), {"nodes": ["pve1", "pve2"], "domain": None})
+        self.assertEqual(os.stat(self.path).st_mode & 0o777, 0o600)
+        self.assertEqual(os.listdir(os.path.dirname(self.path)), ["config.json"])
+        self.assertIn("pve1: ok, Proxmox 9.1.1", self.out.getvalue())
+        self.assertIn("local", "".join(self.asked))
+        for part in ("github", "claude", "codex"):
+            self.assertRegex(self.out.getvalue(), r"(?m)^ +%s +\S.*VM" % part)
+        self.assertIn('"nodes": ["pve1", "pve2"]', " ".join(self.out.getvalue().split()).replace("[ ", "[").replace(" ]", "]"))
+
+    def test_every_answer(self):
+        self.assertEqual(self.init(typed=["pve1", "root", "me", "home.arpa", "codex, github"]), 0)
+        self.assertEqual(self.read(), {"nodes": ["pve1"], "ssh_user": "root", "vm_user": "me", "domain": "home.arpa",
+                                       "provision": ["github", "codex"]})
+        self.assertIn("next: lab keys setup, then: lab image build", self.out.getvalue())
+
+    def test_asks_again_after_a_bad_answer(self):
+        self.assertEqual(self.init(typed=["-x", "pve1", "", "a b", "me", "", "gitlab", "github"]), 0)
+        self.assertEqual(self.read(), {"nodes": ["pve1"], "vm_user": "me", "domain": None, "provision": ["github"]})
+
+    def test_flags(self):
+        self.assertEqual(self.init("--nodes", "pve1,pve2", "--vm-user", "me", "--domain", "", "--provision",
+                                   "claude", "--yes"), 0)
+        self.assertEqual(self.read(), {"nodes": ["pve1", "pve2"], "vm_user": "me", "domain": None, "provision": ["claude"]})
+        self.assertEqual(self.asked, [])
+        self.assertEqual(self.main("--nodes", "pve3", "--ssh-user", "root", "init", "--yes"), 0)
+        self.assertEqual(self.read(), {"nodes": ["pve3"], "ssh_user": "root", "vm_user": "me", "domain": None,
+                                       "provision": ["claude"]})
+        for bad in (["--provision", "gitlab"], ["--domain", ".x"], ["--vm-user", "a b"], ["--nodes", "a;b"]):
+            self.assertEqual(self.init("--yes", *bad), 1)
+        self.assertEqual(self.read()["nodes"], ["pve3"])
+
+    def test_a_flag_answers_its_question(self):
+        self.assertEqual(self.init("--nodes", "pve1", "--domain", "lan", typed=["", "", ""]), 0)
+        self.assertEqual(self.read(), {"nodes": ["pve1"]})
+
+    def test_yes_alone_keeps_the_defaults(self):
+        self.assertEqual(self.init("--yes"), 0)
+        self.assertEqual(self.read(), {})
+
+    def test_without_a_terminal(self):
+        self.assertEqual(self.init("--nodes", "pve1"), 1)
+        self.assertIn("--yes", self.err.getvalue())
+        self.assertEqual(self.asked, [])
+        self.assertFalse(os.path.exists(self.path))
+
+    def test_end_of_input_changes_nothing(self):
+        self.assertEqual(self.init(typed=["pve1"]), 1)
+        self.assertFalse(os.path.exists(self.path))
+
+    def test_existing_answers_are_the_defaults(self):
+        before = dict(self.OLD, future_key={"a": 1}, nodes="pve1,pve2")
+        self.write(before)
+        self.assertEqual(self.init(typed=["", "", "", "", ""]), 0)
+        self.assertEqual(self.read(), before)
+        self.assertIn("lan", "".join(self.asked))
+        self.assertEqual(self.err.getvalue().count("future_key"), 1)
+
+        self.assertEqual(self.init(typed=["pve1 pve4", "", "", "none", "claude", "y"]), 0)
+        self.assertEqual(self.read(), dict(before, nodes=["pve1", "pve4"], domain=None, provision=["claude"]))
+        self.assertEqual(os.stat(self.path).st_mode & 0o777, 0o600)
+
+    def test_asks_before_replacing(self):
+        self.write(self.OLD)
+        for no in ("", "n"):
+            self.assertEqual(self.init(typed=["pve9", "", "", "", "", no]), 1)
+            self.assertEqual(self.read(), self.OLD)
+
+    def test_a_value_set_back_to_its_default_is_left_out(self):
+        self.write({"nodes": ["pve1"], "provision": ["github"], "ssh_user": "root"})
+        self.assertEqual(self.init(typed=["", "none", "", "", "none", "y"]), 0)
+        self.assertEqual(self.read(), {"nodes": ["pve1"]})
+
+    def test_environment_is_not_saved(self):
+        with mock.patch.dict(os.environ, LAB_NODES="pve7", LAB_VM_USER="x"):
+            self.assertEqual(self.init(typed=["pve1", "", "", "lan", ""]), 0)
+        self.assertEqual(self.read(), {"nodes": ["pve1"]})
+
+    def test_node_that_does_not_fit_is_reported_and_saved(self):
+        self.answers = {"down": (255, "", "ssh: connect to host down port 22: Operation timed out\n"),
+                        "debian": (127, "0\ndebian\n", "sh: pveversion: not found\n"),
+                        "alias": (0, self.OK % "pve8", ""), "user": (0, self.OK.replace("0", "1000", 1) % "user", "")}
+        self.assertEqual(self.init("--nodes", "ok,down,debian,alias,user", "--yes"), 0)
+        said = self.out.getvalue()
+        for want in ("ok: ok", "down: .*timed out", "debian: .*not run Proxmox", "alias: .*calls itself pve8",
+                     "user: .*not as root"):
+            self.assertRegex(said, want)
+        self.assertEqual(self.read()["nodes"], ["ok", "down", "debian", "alias", "user"])
+
+    def test_the_check_uses_the_answers(self):
+        seen = []
+
+        def run(runner, node, argv, **kw):
+            seen.append(runner.target(node))
+            return 0, self.OK % node, ""
+        with mock.patch.object(lab.Runner, "run", run), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(lab.main(["init", "--nodes", "pve1", "--ssh-user", "root", "--yes"]), 0)
+        self.assertEqual(seen, ["root@pve1"])
+
+    def test_link_to_a_file_elsewhere_is_kept(self):
+        real = os.path.join(self.dir, "dotfiles.json")
+        os.makedirs(os.path.dirname(self.path))
+        os.symlink(real, self.path)
+        self.assertEqual(self.init("--nodes", "pve1", "--yes"), 0)
+        self.assertTrue(os.path.islink(self.path))
+        self.assertEqual(self.read(), {"nodes": ["pve1"]})
+
+    def test_unwritable(self):
+        with mock.patch.object(lab, "write_private", side_effect=PermissionError("no")):
+            self.assertEqual(self.init("--yes"), 1)
+        self.assertIn("could not write", self.err.getvalue())
+
+    def test_default_node_left_behind(self):
+        self.write({"nodes": ["pve1"], "default_node": "pve1"})
+        self.init("--nodes", "pve2", "--yes")
+        self.assertIn("default_node", self.err.getvalue())
+
+
+class NodeSettingsTest(ConfigTest):
+    """The settings of new images and of bootstrap reach the scripts that run as root."""
+
+    def qm(self, **settings):
+        """The qm commands of an image build, from running its script with fake programs."""
+        l = self.make([], **settings)
+        self.assertEqual(self.call(l, "image", "build", "--node", "pve1"), 0)
+        tools, work = os.path.join(self.dir, "tools"), os.path.join(self.dir, "work")
+        shutil.rmtree(tools, ignore_errors=True)
+        os.makedirs(tools)
+        os.makedirs(work, exist_ok=True)
+        fakes = {"mktemp": "echo '%s'" % work, "curl": "echo 'x *noble-server-cloudimg-amd64.img' > SHA256SUMS",
+                 "sha256sum": "cat >/dev/null", "qemu-img": ":", "virt-customize": ":",
+                 "qm": "python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' \"$@\" >> '%s/qm.log'" % tools}
+        for name, body in fakes.items():
+            with open(os.path.join(tools, name), "w") as f:
+                f.write("#!/bin/sh\n%s\n" % body)
+            os.chmod(os.path.join(tools, name), 0o755)
+        p = lab.subprocess.run(["bash", "-s"], input=l.runner.scripts[0][1], text=True, stdout=lab.subprocess.PIPE,
+                               stderr=lab.subprocess.STDOUT, env=dict(os.environ, PATH=tools + ":" + os.environ["PATH"]))
+        self.assertEqual(p.returncode, 0, p.stdout)
+        with open(os.path.join(tools, "qm.log")) as f:
+            return work, [json.loads(x) for x in f]
+
+    def test_same_commands_as_ever(self):
+        with mock.patch.object(lab.time, "strftime", return_value="T"):
+            work, got = self.qm()
+        self.assertEqual(got, [
+            ["create", "9001", "--name", "lab-T", "--memory", "8192", "--cores", "4", "--cpu", "host", "--ostype", "l26",
+             "--net0", "virtio,bridge=vmbr0", "--scsihw", "virtio-scsi-single", "--serial0", "socket", "--vga", "serial0",
+             "--agent", "enabled=1", "--tags", "lab-image", "--description", "Built by lab from " + self.OLD["image_url"]],
+            ["set", "9001", "--scsi0",
+             "tank:0,import-from=%s/noble-server-cloudimg-amd64.img,discard=on,ssd=1" % work],
+            ["disk", "resize", "9001", "scsi0", "60G"],
+            ["set", "9001", "--boot", "order=scsi0", "--ide2", "tank:cloudinit", "--ciuser", "me", "--ipconfig0",
+             "ip=dhcp", "--sshkeys", work + "/keys.pub"],
+            ["template", "9001"]])
+
+    def test_own_settings(self):
+        create, _, resize, login, _ = self.qm(bridge="vmbr1", vlan=20, vm_cores=2, vm_ram="4G", vm_disk="100G")[1]
+        self.assertEqual(create[create.index("--net0") + 1], "virtio,bridge=vmbr1,tag=20")
+        self.assertEqual(create[create.index("--cores") + 1], "2")
+        self.assertEqual(create[create.index("--memory") + 1], "4096")
+        self.assertEqual(resize[-1], "100G")
+
+    def test_disk_option_wins(self):
+        l = self.make([], vm_disk="100G")
+        self.call(l, "image", "build", "--disk", "30G")
+        self.assertIn("DISK=30G\n", l.runner.scripts[0][1])
+
+    def test_local_user_logs_in(self):
+        l = self.make([vm(100, "a")])
+        l.cfg["vm_user"] = None
+        self.call(l, "image", "build")
+        self.assertIn("CIUSER=local\n", l.runner.scripts[0][1])
+        self.assertEqual(l.user(vm(100, "a")), "local")
+
+
+class NoDomainTest(ConfigTest):
+    def test_the_address_is_used_instead(self):
+        l = self.make([vm(100, "a")], domain=None)
+        l.keys.add_claude("work", TOKEN)
+        l.keys.add_codex("one", AUTH)
+        l.keys.add_github("me", GH_TOKEN)
+        self.assertEqual(self.call(l, "provision", "a"), 0, self.err.getvalue())
+        data = [d for _, _, _, d in l.runner.vm_calls]
+        self.assertFalse(any(lab.REGISTER_NAME in d for d in data))
+        self.assertNotIn("naming it", self.err.getvalue())
+        skill = next(d for d in data if lab.SKILL_INSTALL in d)
+        self.assertIn("http://192.0.2.50:3000", skill)
+        self.assertNotRegex(skill, r"None|a\.lan")
+
+    def test_nodes_are_not_looked_up_under_a_domain(self):
+        asked = []
+        for domain in (None, ""):
+            r = lab.Runner({"domain": domain})
+            r.last_address = {"pve1": "192.0.2.7"}
+            with mock.patch.object(lab, "lookup", asked.append), mock.patch.object(
+                    lab.subprocess, "run", return_value=types.SimpleNamespace(returncode=0, stdout="hostname pve1\n")):
+                self.assertIn("HostName=192.0.2.7", r.route("pve1"))
+        self.assertEqual(asked, ["pve1", "pve1"])
 
 
 class ImageTest(Base):
@@ -225,7 +653,7 @@ class BootstrapTest(Base):
         return self.plain(node, argv, **kw)
 
     def boot(self, *more):
-        return self.call(self.l, "bootstrap", "pve2", "192.168.8.12",
+        return self.call(self.l, "bootstrap", "pve2", "192.0.2.12",
                          *(more or ("--yes", "--fingerprint", lab.fingerprint(self.KEY))))
 
     def scripts(self):
@@ -238,13 +666,14 @@ class BootstrapTest(Base):
         self.assertEqual({n for n, _ in self.l.runner.scripts}, {"pve2"})
         self.assertEqual(self.scripts(), ["POOL", "REPOS", "UPGRADE", "IMAGE"])
         pool, image = self.l.runner.scripts[0][1], self.l.runner.scripts[3][1]
+        self.assertTrue(pool.startswith("POOL=tank\nNODE=pve2\n"))
         self.assertIn("DISK=/dev/nvme1n1\nSERIAL=S-nvme1n1\n", pool)
         self.assertIn("VMID=9000\n", image)  # although pve1 uses that number too
         self.assertIn("/dev/nvme1n1: 2T KINGSTON", self.out.getvalue())
         with open(self.config) as f:
-            self.assertIn("Host pve2\n  HostName 192.168.8.12\n  User root\n", f.read())
+            self.assertIn("Host pve2\n  HostName 192.0.2.12\n  User root\n", f.read())
         with open(self.known) as f:
-            self.assertEqual(f.read(), "192.168.8.12 %s\n" % self.KEY)
+            self.assertEqual(f.read(), "192.0.2.12 %s\n" % self.KEY)
         self.assertEqual(os.stat(self.config).st_mode & 0o777, 0o600)
 
     def test_again_does_only_what_is_missing(self):
@@ -252,6 +681,15 @@ class BootstrapTest(Base):
         self.l.runner.vms.append(vm(9000, "lab-1", node="pve2", template=1, tags="lab-image"))
         self.boot()
         self.assertEqual(self.scripts(), ["REPOS", "UPGRADE"])
+
+    def test_own_pool_name(self):
+        self.l.cfg["pool"] = "fast"
+        self.boot()
+        self.assertIn("POOL=fast\n", self.l.runner.scripts[0][1])
+        self.assertIn("make the ZFS pool fast on", self.out.getvalue())
+        self.disks.append(self.disk("nvme2n1"))
+        with self.assertRaisesRegex(lab.LabError, "for the fast pool"):
+            self.boot()
 
     def test_existing_pool_needs_no_disk(self):
         self.info["pools"], self.disks = "tank", []
@@ -461,18 +899,18 @@ class SSHTest(Base):
         argv = self.argv(self.make([vm(100, "a")]))
         self.assertIn("KnownHostsCommand=/bin/echo lab-vm ssh-ed25519 HOSTKEY", argv)
         self.assertIn("StrictHostKeyChecking=yes", argv)
-        self.assertEqual(argv[-1], "calvin@192.168.8.50")
+        self.assertEqual(argv[-1], "me@192.0.2.50")
 
     def test_command_uses_the_shell_setup(self):
         argv = self.argv(self.make([vm(100, "a")]), "claude", "-p", "hi")
-        self.assertEqual(argv[-2], "calvin@192.168.8.50")
+        self.assertEqual(argv[-2], "me@192.0.2.50")
         self.assertTrue(argv[-1].endswith("; claude -p hi"))
         self.assertIn("shell.sh", argv[-1])
 
     def test_falls_back_without_a_key(self):
         l = self.make([vm(100, "a")])
         l.host_key = mock.Mock(side_effect=lab.LabError("no"))
-        self.assertEqual(self.argv(l), ["ssh", "calvin@192.168.8.50"])
+        self.assertEqual(self.argv(l), ["ssh", "me@192.0.2.50"])
 
     def test_shell_functions(self):
         with tempfile.TemporaryDirectory() as d:
@@ -619,10 +1057,10 @@ class CompletionTest(Base):
     def test_copy_remembers_where_the_vm_is(self):
         self.l.cache = os.path.join(self.dir, "vms.json")
         self.tab("cp x api:")
-        with mock.patch.object(self.l, "locate", return_value=("192.168.8.51", "NEW")) as locate:
+        with mock.patch.object(self.l, "locate", return_value=("192.0.2.51", "NEW")) as locate:
             self.tab("cp x api:")
             locate.assert_not_called()
-            self.assertEqual(self.l.runner.vm_calls[-1][:2], ("192.168.8.50", "ssh-ed25519 HOSTKEY"))
+            self.assertEqual(self.l.runner.vm_calls[-1][:2], ("192.0.2.50", "ssh-ed25519 HOSTKEY"))
             answers = [(255, "", "host key mismatch"), (0, "new.txt\n", "")]
             self.l.runner.vm = lambda *a, **kw: answers.pop(0)
             self.assertEqual(self.tab("cp x api:"), ["api:new.txt"])
@@ -1315,7 +1753,7 @@ class RunTest(Base):
     def test_all_means_managed_and_running(self):
         l = self.make([vm(100, "a", tags="lab-managed"), vm(101, "b"),
                        vm(102, "c", status="stopped", tags="lab-managed")])
-        self.assertIn("calvin@192.168.8.50", self.run_on(l, all=True)[1])
+        self.assertIn("me@192.0.2.50", self.run_on(l, all=True)[1])
         with self.assertRaises(lab.LabError):
             self.run_on(l, "a", all=True)
         with self.assertRaises(lab.LabError):
@@ -1360,7 +1798,7 @@ class ProvisionTest(Base):
         l = self.ready(tags="mine")
         self.assertEqual(self.call(l, "provision", "a"), 0, self.err.getvalue())
         for ip, key, command, data in l.runner.vm_calls:
-            self.assertEqual((ip, key), ("192.168.8.50", "ssh-ed25519 HOSTKEY"))
+            self.assertEqual((ip, key), ("192.0.2.50", "ssh-ed25519 HOSTKEY"))
             self.assertNotIn(TOKEN, command)
             self.assertNotIn("r1", command)
         self.assertTrue(any("sr login claude work --token" in c and d == TOKEN for _, _, c, d in l.runner.vm_calls))
