@@ -1,0 +1,24 @@
+name: Bug report
+description: Something does not work as it should
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Remove tokens, keys, host names and addresses before you paste anything.
+        Report security problems [privately](https://github.com/cgrunewald/homelab-cli/security) instead.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+      description: Include the command you ran and its output. `lab -v <command>` shows the SSH commands.
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: From `lab --version` and `python3 --version`, your operating system, and Proxmox VE.
+      placeholder: lab 0.3.3, Python 3.13, macOS 26, Proxmox VE 9.1
+    validations:
+      required: true
