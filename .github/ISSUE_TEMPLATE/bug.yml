@@ -11,7 +11,7 @@ body:
     id: what
     attributes:
       label: What happened, and what did you expect?
-      description: Include the command you ran and its output. `lab -v <command>` shows the SSH commands.
+      description: Include the command you ran and its output. `lab -v <command>` shows the SSH commands. Lines from `~/.local/state/lab/lab.log` can help too.
     validations:
       required: true
   - type: input

@@ -23,6 +23,8 @@
   as before, and `secret-tool` elsewhere.
 - Settings for the ZFS pool (`pool`), the network (`bridge`, `vlan`) and the size of new images
   (`vm_cores`, `vm_ram`, `vm_disk`).
+- A log of commands, steps, warnings and errors in `~/.local/state/lab/lab.log`, without prompts,
+  notes or secrets. `"log"` can be `info`, `debug` or `off`.
 - `lab` works without nodes, for Linux machines only.
 - `"domain": null` is for networks whose DNS does not know VMs. `lab` then uses addresses.
 

@@ -23,6 +23,9 @@ AUTH = json.dumps({"tokens": {"refresh_token": "r1"}})
 AUTH2 = json.dumps({"tokens": {"refresh_token": "r2"}})
 
 
+RealRunner = lab.Runner  # some tests replace it
+
+
 class FakeRunner:
     def __init__(self, vms):
         self.vms, self.calls, self.scripts, self.vm_calls = vms, [], [], []
@@ -106,6 +109,15 @@ class FakeKeychain:
 def vm(vmid, name, node="pve1", template=0, status="running", tags=""):
     return {"vmid": vmid, "name": name, "node": node, "template": template, "status": status,
             "tags": tags, "type": "qemu", "maxmem": 8 << 30, "maxcpu": 4, "maxdisk": 60 << 30}
+
+
+def setUpModule():
+    """No test writes to the log of the person who runs it."""
+    d = tempfile.TemporaryDirectory()
+    unittest.addModuleCleanup(d.cleanup)
+    env = mock.patch.dict(os.environ, XDG_STATE_HOME=d.name)
+    env.start()
+    unittest.addModuleCleanup(env.stop)
 
 
 class Base(unittest.TestCase):
@@ -263,6 +275,7 @@ class SettingsTest(ConfigTest):
                "vlan": [0, 4095, "x", True, 1.5], "vm_cores": [0, "x", None, True], "vm_ram": ["8", "x", None, True, 0],
                "vm_disk": ["x", "1G", None, "60G;id"], "domain": [".lan", "a b", 5, "lan."],
                "provision": ["github", ["gitlab"], [["github"]], None], "secret_store": ["vault", None, []],
+               "log": ["loud", None, True],
                "connect_timeout": [0, "x"], "ssh_pubkeys": ["a.pub", [1]], "image_url": ["", "-o x", 5],
                "image_packages": ["git", ["a b"], ["--x"]], "node_major": [0, "x"], "reserve_ram": ["x", None],
                "ram_ratio": [0, "x", True], "cpu_ratio": [None, -1], "disk_warn": ["x", -1], "disk_max": [[]],
@@ -2723,6 +2736,167 @@ class PartKeysTest(Base):
         l.add_codex = lambda name=None: None
         self.call(l, "keys", "add", "codex")
         self.assertIn("lab init --provision claude,codex", self.err.getvalue())
+
+
+
+class LogTest(Base):
+    """What lab leaves in its log file, run the way a person runs it."""
+
+    def setUp(self):
+        super().setUp()
+        self.path = os.path.join(self.dir, "state", "lab", "lab.log")
+        self.config = os.path.join(self.dir, "config.json")
+        self.settings()
+        self.runner = FakeRunner([vm(100, "web")])
+        for p in (mock.patch.dict(os.environ, XDG_STATE_HOME=os.path.join(self.dir, "state"), LAB_CONFIG=self.config,
+                                  XDG_CACHE_HOME=os.path.join(self.dir, "cache")),
+                  mock.patch.object(lab, "Runner", lambda cfg, verbose=False: self.runner),
+                  mock.patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO()))):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def settings(self, **more):
+        with open(self.config, "w") as f:
+            json.dump(dict({"nodes": ["pve1"], "vm_user": "me"}, **more), f)
+
+    def main(self, *argv):
+        self.out, self.err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(self.out), contextlib.redirect_stderr(self.err):
+            return lab.main(list(argv))
+
+    def log(self):
+        try:
+            with open(self.path) as f:
+                return f.read()
+        except FileNotFoundError:
+            return ""
+
+    def test_a_command_leaves_its_start_and_end(self):
+        self.assertEqual(self.main("stop", "web", "--force"), 0)
+        first, last = self.log().splitlines()[0], self.log().splitlines()[-1]
+        self.assertRegex(first, r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d{4} \[\d+\] INFO lab [\d.]+: stop target=web force$")
+        self.assertRegex(last, r"INFO stop: exit 0 after \d+\.\ds$")
+        self.assertEqual(os.stat(self.path).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(os.path.dirname(self.path)).st_mode & 0o777, 0o700)
+
+    def test_errors_and_warnings(self):
+        self.settings(colour=1)
+        self.assertEqual(self.main("info", "nosuch"), 1)
+        self.assertRegex(self.log(), r"WARNING config \S+: unknown key 'colour'")
+        self.assertRegex(self.log(), r"ERROR no VM with name 'nosuch'")
+        self.assertIn("info: exit 1", self.log())
+        self.assertIn("lab: no VM with name 'nosuch'", self.err.getvalue())  # and still on the screen
+
+    def test_a_wrong_config_is_logged(self):
+        self.settings(vm_cores="many")
+        self.assertEqual(self.main("ls"), 1)
+        self.assertRegex(self.log(), r'ERROR config \S+: "vm_cores" must be')
+
+    def test_a_crash_leaves_its_traceback(self):
+        with mock.patch.object(lab.Lab, "cmd_ls", side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                self.main("ls")
+        self.assertIn("RuntimeError: boom", self.log())
+        self.assertIn("Traceback", self.log())
+        for line in self.log().splitlines():
+            self.assertRegex(line, r"^\d{4}-")  # one entry stays one line
+
+    def test_private_text_stays_out(self):
+        prompt = "fix the login page of project-tulip"
+        self.main("note", "web", "door code 4711")
+        self.main("agent", "start", prompt)            # the target is missing, so the prompt is in its place
+        self.main("run", "web", "--", "deploy", "--password=hunter22")
+        self.main("ssh", "nosuch", "--", "export KEY=swordfish")
+        self.main("secrets", "set", "swordfish-value")  # the value in place of the name
+        self.main("secrets", "grant", "web", "swordfish-value")
+        self.main("keys", "rm", "claude", "sk-ant-oat01-abcdefgh")
+        for text in ("4711", "tulip", "hunter22", "swordfish", "abcdefgh"):
+            self.assertNotIn(text, self.log())
+        for name in ("note target=web", "agent action=start", "secrets action=grant", "keys action=rm provider=claude"):
+            self.assertIn(": " + name, self.log())
+
+    def test_tokens_in_messages_are_masked(self):
+        lab.LOG.open("info")
+        self.addCleanup(lab.LOG.close)
+        for token in ("sk-ant-oat01-Ab_c-9", "gho_abcDEF123456", "github_pat_11AB_cd", "ghp_abcDEF123456",
+                      "eyJhbGciOi.eyJzdWIi.c2lnbmF0", "sk-proj-abcdef123456"):
+            lab.LOG.error("failed with %s here" % token)
+            self.assertNotIn(token, self.log())
+        self.assertIn("failed with *** here", self.log())
+
+    def test_text_from_elsewhere_cannot_forge_a_line(self):
+        lab.LOG.open("info")
+        self.addCleanup(lab.LOG.close)
+        lab.LOG.error("bad\n2026-01-01T00:00:00+0000 [1] INFO fake\x1b[31m" + "x" * 9000)
+        self.assertEqual(len(self.log().splitlines()), 1)
+        self.assertNotIn("\x1b", self.log())
+        self.assertLess(len(self.log()), 5000)
+
+    def test_steps_of_provisioning(self):
+        lab.LOG.open("info")
+        self.addCleanup(lab.LOG.close)
+
+        def fail():
+            raise lab.LabError("no route")
+        with contextlib.redirect_stderr(io.StringIO()):
+            step = lab.Lab(lab.load_config(), runner=self.runner).stepper("web", [])
+            step("installing tools", fail)
+        self.assertRegex(self.log(), r"INFO web: installing tools\n.*WARNING no route\n$")
+
+    def test_ssh_calls(self):
+        calls = [("info", 255, True), ("info", 1, False), ("debug", 1, True), ("debug", 0, True)]
+        for level, rc, logged in calls:
+            with self.subTest(level=level, rc=rc):
+                lab.LOG.open(level)
+                self.addCleanup(lab.LOG.close)
+                before = len(self.log())
+                done = types.SimpleNamespace(returncode=rc, stdout="", stderr="Connection refused")
+                runner = RealRunner({"vm_user": "me", "ssh_user": None})
+                runner._routes["pve1"] = []
+                with mock.patch.object(lab.subprocess, "run", return_value=done):
+                    runner.run("pve1", ["qm", "set", "100", "--description", "door code 4711"])
+                new = self.log()[before:]
+                self.assertEqual(bool(new), logged)
+                self.assertNotIn("4711", new)
+                if logged:
+                    self.assertRegex(new, r"ssh pve1: qm set: exit %d after" % rc)
+                if rc == 255:
+                    self.assertRegex(new, "WARNING .*Connection refused")
+
+    def test_off_and_levels(self):
+        self.settings(log="off")
+        self.main("ls")
+        self.assertFalse(os.path.exists(self.path))
+        self.settings(log="loud")
+        self.assertEqual(self.main("ls"), 1)
+        self.assertIn('"log" must be one of: info, debug, off', self.err.getvalue())
+
+    def test_completion_does_not_log(self):
+        self.main("__complete", "fish", "info", "")
+        self.assertEqual(self.log(), "")
+
+    def test_a_log_that_cannot_be_written_changes_nothing(self):
+        with open(os.path.join(self.dir, "state"), "w"):  # a file where the directory should be
+            pass
+        self.assertEqual(self.main("ls"), 0)
+        self.assertEqual(self.err.getvalue(), "")
+        self.assertIn("web", self.out.getvalue())
+
+    def test_a_long_log_is_rotated_once(self):
+        os.makedirs(os.path.dirname(self.path))
+        for text in ("first", "second"):
+            with open(self.path, "w") as f:
+                f.write(text + "\n" + "x" * lab.LOG_MAX)
+            self.main("ls")
+            self.assertLess(len(self.log()), 5000)
+            with open(self.path + ".1") as f:
+                self.assertTrue(f.read().startswith(text))
+        self.assertEqual(sorted(os.listdir(os.path.dirname(self.path))), ["lab.log", "lab.log.1"])
+
+    def test_handing_over_to_ssh_is_logged(self):
+        with mock.patch.object(lab.os, "execvp", side_effect=SystemExit(0)), self.assertRaises(SystemExit):
+            self.main("ssh", "pve1")
+        self.assertIn("INFO continues as ssh", self.log())
 
 
 if __name__ == "__main__":

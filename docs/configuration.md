@@ -78,6 +78,12 @@ bootstrapped. Existing images and VMs keep what they have. `lab` also logs in to
 existing VMs as `vm_user`. If you change it, use `lab ssh web --user me` for VMs made
 before.
 
+### Log
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `log` | text | `"info"` | what goes to the [log file](#the-log): `info`, `debug` (every SSH call too) or `off` |
+
 ## Environment variables and options
 
 Later ones win: defaults, the file, environment variables, options.
@@ -136,6 +142,27 @@ Elsewhere:
 
 - `~/.cache/lab` holds VM names and addresses for tab completion, and a lock. You can
   delete it. `XDG_CACHE_HOME` moves it.
+- `~/.local/state/lab/lab.log` is the [log](#the-log). `XDG_STATE_HOME` moves it.
 - `lab completion fish --install` writes
   `~/.local/share/fish/vendor_completions.d/lab.fish`. `XDG_DATA_HOME` moves it.
 - `lab bootstrap` can add a node to `~/.ssh/known_hosts` and `~/.ssh/config`.
+
+## The log
+
+When something went wrong, look in `~/.local/state/lab/lab.log`:
+
+```
+2026-01-15T09:30:12+0100 [4242] INFO lab 0.4.0: provision target=web
+2026-01-15T09:30:14+0100 [4242] INFO web: installing tools
+2026-01-15T09:30:51+0100 [4242] WARNING gh is not installed on this computer
+2026-01-15T09:30:55+0100 [4242] INFO provision: exit 1 after 43.2s
+```
+
+It has each command with its steps, warnings, errors, failed connections, exit code and
+duration. The number in brackets tells commands apart that ran at the same time. With
+`"log": "debug"` it also has every SSH call, with the time it took.
+
+Prompts, notes, the commands you run on VMs and the values of secrets are left out, and
+tokens in error messages are replaced by `***`. Names of nodes, VMs and files can be in it,
+so read it before you share it. Only your user can read the file. At 1 MB it becomes
+`lab.log.1`, which replaces the one before. Tab completion is not logged.
