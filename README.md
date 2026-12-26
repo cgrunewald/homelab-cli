@@ -27,7 +27,8 @@ names the VMs it had. A node that never answered is only shown by `lab nodes` an
 
 ## Commands
 - `lab machine [ls | add <name> [user@host] | rm <name>]`: Linux machines that are not VMs
-- `lab ls [--type vm|machine|template] [--tag T] [--node N] [--all] [--ips] [--json]`: with the current CPU load, RAM and disk use of each
+- `lab ls [--type vm|machine|template] [--tag T] [--node N] [--all] [--ips] [--json]`
+- `lab load [--type vm|machine] [--tag T] [--node N] [--json]`: the current CPU load, RAM and disk use of each
 - `lab info <target> [--json]`
 - `lab bootstrap <node> [address] [--pool-disk DISK] [--reboot]`: set up a freshly installed Proxmox node
 - `lab image build [--node pve1] [--storage tank] [--disk 60G]` / `lab image ls`
@@ -50,7 +51,7 @@ names the VMs it had. A node that never answered is only shown by `lab nodes` an
 - `lab snap <target> [ls | create <name> | rollback <name> | rm <name>]`
 - `lab rm <target> [--force]`
 
-`lab ls` and `lab info` show `2.5 of 4` for CPU: the 1-minute load average, and
+`lab load` and `lab info` show `2.5 of 4` for CPU: the 1-minute load average, and
 the cores. RAM and disk are what is in use, without the disk cache. Each VM is asked
 through its guest agent, because Proxmox counts the cache as used RAM. `?` means the
 VM is on but did not answer. A VM that is off shows only its size.

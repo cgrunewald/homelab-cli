@@ -560,7 +560,7 @@ class CompletionTest(Base):
                     if act.choices:
                         help_ = {"provider": lab.PROVIDER_HELP, "type": lab.TYPE_HELP, "codex": lab.CODEX_HELP}.get(
                             act.dest) or lab.ACTION_HELP[cmd]
-                        self.assertEqual(set(act.choices), set(help_))
+                        self.assertLessEqual(set(act.choices), set(help_))
 
     def test_commands_and_options(self):
         self.assertIn("ssh", self.tab(""))
@@ -789,18 +789,34 @@ class UsageTest(Base):
         self.l = self.make([vm(100, "busy"), vm(101, "mute"), vm(102, "off", status="stopped"), vm(900, "tpl", template=1)])
         self.l.runner.usage[100] = self.USAGE
 
-    def test_ls(self):
+    def test_ls_shows_sizes_and_does_not_ask_for_usage(self):
         self.call(self.l, "ls", "--all")
+        self.assertRegex(self.out.getvalue(), r"STATUS +CPU +RAM +DISK +TAGS")
+        self.assertRegex(self.out.getvalue(), r"busy .*running +4 +8G +60G")
+        self.call(self.l, "ls", "--json")
+        self.assertFalse({"load", "memory_used_bytes", "disk_used_bytes"} & set(json.loads(self.out.getvalue())[0]))
+        self.assertFalse([c for _, c in self.l.runner.calls if "/proc/loadavg" in " ".join(c)])
+
+    def test_load(self):
+        self.assertEqual(self.call(self.l, "load"), 0)
+        self.assertRegex(self.out.getvalue(), r"STATUS +CPU LOAD +RAM +DISK")
         lines = {x.split()[1]: x for x in self.out.getvalue().splitlines()}
         self.assertRegex(lines["busy"], r"2\.5 of 4 +1\.5G of 8G +12G of 60G")
         self.assertRegex(lines["mute"], r"\? of 4 +\? of 8G +\? of 60G")  # unknown is not idle
         self.assertRegex(lines["off"], r"stopped +4 +8G +60G")
-        self.assertRegex(lines["tpl"], r"- +4 +8G +60G")
+        self.assertNotIn("tpl", lines)
         asked = [c[5:] for _, c in self.l.runner.calls if "/proc/loadavg" in " ".join(c)]
         self.assertEqual(asked, [["100", "101"]])  # one connection for the whole node
 
-    def test_json(self):
-        self.call(self.l, "ls", "--json")
+    def test_load_filters(self):
+        self.l = self.make([vm(100, "a", tags="x"), vm(101, "b"), vm(200, "c", node="pve2", tags="x")])
+        self.call(self.l, "load", "--tag", "x", "--node", "pve1")
+        self.assertEqual([x.split()[1] for x in self.out.getvalue().splitlines()[1:] if x.split()[0].isdigit()], ["a"])
+        asked = [c[5:] for _, c in self.l.runner.calls if "/proc/loadavg" in " ".join(c)]
+        self.assertEqual(asked, [["100"]])
+
+    def test_load_json(self):
+        self.call(self.l, "load", "--json")
         got = {d["name"]: (d["load"], d["memory_used_bytes"], d["disk_used_bytes"]) for d in json.loads(self.out.getvalue())}
         self.assertEqual(got, {"busy": (2.49, 1536 << 20, 12 << 30), "mute": (None,) * 3, "off": (None,) * 3})
 
@@ -922,12 +938,14 @@ class MachineTest(Base):
     def test_usage(self):
         self.add()
         self.replies["system=$(uname"] = self.PROBE + UsageTest.USAGE
-        self.call(self.l, "ls", "--type", "machine")
+        self.call(self.l, "load", "--type", "machine")
         self.assertRegex(self.out.getvalue(), r"online +2\.5 of 16 +1\.5G of 32G +12G of 1G")
+        self.call(self.l, "ls", "--type", "machine")
+        self.assertRegex(self.out.getvalue(), r"online +16 +32G +1G")
         self.call(self.l, "info", "box", "--json")
         self.assertIn('"load": 2.49', self.out.getvalue())
         self.replies["system=$(uname"] = (255, "", "timed out")
-        self.call(self.l, "ls", "--type", "machine")
+        self.call(self.l, "load", "--type", "machine")
         self.assertRegex(self.out.getvalue(), r"offline +- +- +-")
 
     def test_tag_and_note(self):

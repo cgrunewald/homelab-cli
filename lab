@@ -601,6 +601,10 @@ def with_usage(runner, vms):
     return [dict(v, **got.get(v.get("node"), {}).get(int(v["vmid"]), parse_usage(""))) for v in vms]
 
 
+def size_cells(v):
+    return [str(v.get("maxcpu") or "-"), human_bytes(v.get("maxmem")), human_bytes(v.get("maxdisk"))]
+
+
 def usage_cells(v):
     """CPU load, RAM and disk as "used of size"; "?" if something that is on did not say."""
     on = v.get("status") in ("running", "online") and not v.get("template")
@@ -609,9 +613,10 @@ def usage_cells(v):
         if not on or size == "-":
             return size
         return "%s of %s" % ("?" if used is None else show(used), size)
-    return [cell(v.get("load"), str(v.get("maxcpu") or "-"), lambda x: "%.1f" % x),
-            cell(v.get("ram_used"), human_bytes(v.get("maxmem")), human_bytes),
-            cell(v.get("disk_used"), human_bytes(v.get("maxdisk")), human_bytes)]
+    cpu, ram, disk = size_cells(v)
+    return [cell(v.get("load"), cpu, lambda x: "%.1f" % x),
+            cell(v.get("ram_used"), ram, human_bytes),
+            cell(v.get("disk_used"), disk, human_bytes)]
 
 
 def usage_json(v):
@@ -2407,7 +2412,8 @@ class Lab:
         return 0
 
     # ---- ls ----
-    def cmd_ls(self, a):
+    def cmd_ls(self, a, usage=False):
+        """List VMs and machines; with usage, also ask each what it is doing right now."""
         machines = [] if a.node or a.type in ("vm", "template") else self.machines.all()
         for t in a.tag or []:
             machines = [m for m in machines if t.lower() in vm_tags(m)]
@@ -2432,9 +2438,9 @@ class Lab:
             vms = [v for v in vms if t in [x.lower() for x in vm_tags(v)]]
         vms.sort(key=lambda v: (v.get("node") or "", int(v.get("vmid"))))
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
-            usage = ex.submit(with_usage, self.runner, vms)
+            asking = ex.submit(with_usage, self.runner, vms) if usage else None
             ips = fetch_ips_parallel(self.runner, vms) if a.ips else {}
-            vms = usage.result() + machines
+            vms = (asking.result() if asking else vms) + machines
 
         if a.json:
             out = []
@@ -2444,7 +2450,7 @@ class Lab:
                     "status": v.get("status"), "template": bool(v.get("template")),
                     "cpus": v.get("maxcpu"), "memory_bytes": v.get("maxmem"),
                     "disk_bytes": v.get("maxdisk"), "uptime": v.get("uptime"),
-                    "tags": vm_tags(v), **usage_json(v),
+                    "tags": vm_tags(v), **(usage_json(v) if usage else {}),
                 }
                 if is_machine(v):
                     d.update(address=v["address"], user=v["user"], port=v["port"], os=v.get("os"))
@@ -2455,7 +2461,7 @@ class Lab:
             return 0
 
         c = Color(use_color())
-        headers = ["VMID", "NAME", "TYPE", "NODE", "STATUS", "CPU LOAD", "RAM", "DISK", "TAGS"]
+        headers = ["VMID", "NAME", "TYPE", "NODE", "STATUS", "CPU LOAD" if usage else "CPU", "RAM", "DISK", "TAGS"]
         if a.ips:
             headers.append("IP")
         rows = []
@@ -2468,7 +2474,7 @@ class Lab:
                 c(kind(v), TYPE_COLORS[kind(v)]),
                 v.get("node") or "-",
                 c(status_, STATUS_COLORS.get(status_, "0")),
-                *usage_cells(v),
+                *(usage_cells(v) if usage else size_cells(v)),
                 c(",".join(tags), "35") if tags else "",
             ]
             if a.ips:
@@ -2480,6 +2486,11 @@ class Lab:
             eprint("no machines yet; add one with: lab machine add <name> [user@host]" if a.type == "machine"
                    else "no VMs found")
         return 0
+
+    # ---- load ----
+    def cmd_load(self, a):
+        a.all = a.ips = False
+        return self.cmd_ls(a, usage=True)
 
     # ---- info ----
     def snapshots(self, node, vmid):
@@ -4330,6 +4341,12 @@ def build_parser():
     s.add_argument("--node", help="only VMs on this node")
     s.add_argument("--all", action="store_true", help="include templates")
     s.add_argument("--ips", action="store_true", help="fetch live IPv4s via guest agent")
+    s.add_argument("--json", action="store_true", help="JSON output")
+
+    s = sub.add_parser("load", help="show the CPU load, RAM and disk use of VMs and machines right now")
+    s.add_argument("--type", choices=["vm", "machine"], help="only this type")
+    s.add_argument("--tag", action="append", help="only those with this tag (repeatable, AND)")
+    s.add_argument("--node", help="only VMs on this node")
     s.add_argument("--json", action="store_true", help="JSON output")
 
     s = sub.add_parser("nodes", help="show how much room each Proxmox node has")
