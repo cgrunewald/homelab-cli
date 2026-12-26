@@ -11,7 +11,7 @@
 - `lab snap web rollback` tells you when the VM is off afterwards, and how to start it.
 - The log no longer has a warning about a failed connection for each time `lab` asks a VM that
   is still starting for its address.
-- Install with Homebrew: `brew install cgrunewald/tap/homelab-cli`.
+- Install with Homebrew: `brew install cgrunewald/tap/sr cgrunewald/tap/homelab-cli`.
 
 ## 0.4.0 - 2026-12-26
 

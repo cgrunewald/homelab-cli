@@ -40,12 +40,13 @@ version. No nodes? `lab` also works with [Linux machines](docs/machines.md) alon
 With [Homebrew](https://brew.sh), on macOS or Linux:
 
 ```bash
-brew install cgrunewald/tap/homelab-cli
+brew install cgrunewald/tap/sr cgrunewald/tap/homelab-cli
 lab --version
 ```
 
-This also installs tab completion, Python, and [sr](https://github.com/cgrunewald/sr), which
-`lab` asks for your Claude accounts if you turn on Claude logins.
+[sr](https://github.com/cgrunewald/sr) tells `lab` which Claude accounts you have, if you turn
+on Claude logins. Homebrew installs only what you name from a tap like this one, so name both.
+Python and tab completion come along.
 
 Or from a clone:
 
