@@ -2863,6 +2863,26 @@ class LogTest(Base):
                 if rc == 255:
                     self.assertRegex(new, "WARNING .*Connection refused")
 
+    def test_a_guest_agent_that_is_not_up_yet_is_no_failed_connection(self):
+        """Proxmox's qm also exits with 255, and a VM that boots has no agent for a while."""
+        runner = RealRunner({"vm_user": "me", "ssh_user": None})
+        runner._routes["pve1"] = []
+        agent = ["qm", "guest", "cmd", "100", "network-get-interfaces"]
+        for argv, err, logged in (
+                (agent, "QEMU guest agent is not running\n", False),
+                (agent, "VM 100 is not running\n", False),
+                (agent, "ssh: connect to host pve1 port 22: Connection refused\n", True),
+                (agent, "Connection closed by 192.0.2.11 port 22\n", True),
+                (["qm", "set", "100"], "VM 100 is not running\n", True)):
+            with self.subTest(argv=argv, err=err):
+                lab.LOG.open("info")
+                self.addCleanup(lab.LOG.close)
+                before = len(self.log())
+                done = types.SimpleNamespace(returncode=255, stdout="", stderr=err)
+                with mock.patch.object(lab.subprocess, "run", return_value=done):
+                    self.assertEqual(runner.run("pve1", argv), (255, "", err))
+                self.assertEqual("WARNING" in self.log()[before:], logged)
+
     def test_off_and_levels(self):
         self.settings(log="off")
         self.main("ls")
@@ -2897,6 +2917,30 @@ class LogTest(Base):
         with mock.patch.object(lab.os, "execvp", side_effect=SystemExit(0)), self.assertRaises(SystemExit):
             self.main("ssh", "pve1")
         self.assertIn("INFO continues as ssh", self.log())
+
+
+class SnapTest(Base):
+    def rollback(self, status):
+        runner = FakeRunner([vm(100, "web")])
+        run = runner.run
+
+        def answer(node, argv, **kw):
+            rc = run(node, argv, **kw)
+            return status if list(argv) == ["qm", "status", "100"] else rc
+        runner.run = answer
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(lab.main(["--nodes", "pve1", "snap", "web", "rollback", "before"], runner=runner), 0)
+        self.assertIn(("pve1", ["qm", "rollback", "100", "before"]), runner.calls)
+        return out.getvalue()
+
+    def test_a_rollback_that_leaves_the_vm_off_says_so(self):
+        self.assertEqual(self.rollback((0, "status: stopped\n", "")),
+                         "web rolled back to 'before'\nit is off now; start it with: lab start web\n")
+
+    def test_a_rollback_that_leaves_it_running_or_unknown_does_not(self):
+        for status in ((0, "status: running\n", ""), (255, "", "no route")):
+            self.assertEqual(self.rollback(status), "web rolled back to 'before'\n")
 
 
 if __name__ == "__main__":

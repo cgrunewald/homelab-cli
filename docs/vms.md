@@ -56,8 +56,9 @@ lab snap web rollback before-upgrade
 lab snap web rm before-upgrade
 ```
 
-A snapshot holds the disk, not the memory. That includes logins saved on the disk, so
-a rollback can bring back an old Codex login. `lab provision web` replaces it.
+A snapshot holds the disk, not the memory, so a VM is off after a rollback. Start it with
+`lab start web`. The disk includes saved logins, so a rollback can bring back an old Codex
+login. `lab provision web` replaces it.
 
 ## Tags and notes
 

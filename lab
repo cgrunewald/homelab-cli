@@ -204,7 +204,8 @@ class Log:
     def ssh(self, where, what, rc, started, err=""):
         """255 is ssh's own exit code: the connection failed. Others are often a normal answer."""
         text = "ssh %s: %s: exit %d after %.1fs" % (where, what, rc, time.monotonic() - started)
-        if rc == 255:
+        # Proxmox's qm exits with 255 too, and a VM that is starting has no guest agent for a while.
+        if rc == 255 and not (what == "qm guest" and re.search(r"^(QEMU guest agent|VM \d+) is not running", err, re.M)):
             self.warning(text + (": " + err.strip().splitlines()[-1] if err and err.strip() else ""))
         else:
             self.debug(text)
@@ -4962,6 +4963,9 @@ class Lab:
         elif action == "rollback":
             check(self.runner, node, ["qm", "rollback", vmid, a.snap], timeout=600)
             print("%s rolled back to '%s'" % (v.get("name"), a.snap))
+            rc, out, _ = self.runner.run(node, ["qm", "status", vmid])
+            if rc == 0 and "stopped" in out:
+                print("it is off now; start it with: lab start %s" % v.get("name"))
         elif action == "rm":
             check(self.runner, node, ["qm", "delsnapshot", vmid, a.snap], timeout=600)
             print("snapshot '%s' deleted from %s" % (a.snap, v.get("name")))
