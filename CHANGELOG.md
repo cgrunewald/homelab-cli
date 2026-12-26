@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.2 - 2026-12-26
+
+- Security: `lab cp` from or to a VM no longer lets the shell there run what is between
+  backticks in a file name. It happened when your computer has rsync 3.2.4 to 3.2.7, such as
+  the 3.2.7 of Ubuntu 24.04. The rsync in macOS was not affected.
+
 ## 0.4.1 - 2026-12-26
 
 - `lab snap web rollback` tells you when the VM is off afterwards, and how to start it.
