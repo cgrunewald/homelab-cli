@@ -2861,6 +2861,19 @@ class LogTest(Base):
             step("installing tools", fail)
         self.assertRegex(self.log(), r"INFO web: installing tools\n.*WARNING no route\n$")
 
+    def test_asking_a_node_leaves_lab_s_own_stdin_alone(self):
+        # "echo hi | lab ssh web -- cat": the ssh to the node must not swallow what is meant for the VM.
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "ssh"), "w") as f:
+                f.write("#!/bin/sh\ncat\n")
+            os.chmod(os.path.join(d, "ssh"), 0o755)
+            code = ("import importlib.machinery as m, sys; lab = m.SourceFileLoader('lab', %r).load_module();"
+                    "r = lab.Runner(dict(lab.DEFAULTS, nodes=['pve1'])); got = r.run('pve1', ['true'])[1];"
+                    "sys.stdout.write(repr((got, sys.stdin.read())))" % os.path.join(HERE, "lab"))
+            p = lab.subprocess.run([sys.executable, "-W", "ignore", "-c", code], input="for the VM", text=True, capture_output=True,
+                                   env=dict(os.environ, PATH=d + os.pathsep + os.environ["PATH"], HOME=d))
+        self.assertEqual(p.stdout, repr(("", "for the VM")), p.stderr)
+
     def test_ssh_calls(self):
         calls = [("info", 255, True), ("info", 1, False), ("debug", 1, True), ("debug", 0, True)]
         for level, rc, logged in calls:

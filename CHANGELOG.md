@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `echo hi | lab ssh web -- cat` works: what you pipe to a command on a VM reaches it. Before, `lab`
+  lost it while it looked up the VM's address.
+
 ## 0.5.0 - 2026-12-26
 
 - `lab --cli` prints a guide for AI agents: how to use `lab` and set it up, what is configured on
