@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.0 - 2026-12-30
 
 - `lab shutdown` turns off every Proxmox node, and `lab reboot` without a name restarts them. Both
   list what is running, ask you to type `yes`, and shut down all VMs and containers cleanly first.
