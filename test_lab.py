@@ -1861,6 +1861,55 @@ class MachineTest(Base):
         with self.assertRaisesRegex(lab.LabError, "same machine as x"):
             self.call(self.l, "machine", "add", "y")
 
+    def add_typing(self, typed, *argv, user="me", accepts=True):
+        """machine add in a terminal, on a machine that lacks the key until ssh-copy-id puts it there."""
+        self.ran, self.known = [], None
+        self.replies["system=$(uname"] = (255, "", "me@box: Permission denied (publickey,password).")
+        self.l.ssh_settings = lambda address: {"hostname": "10.0.0.5", "user": user, "port": "22"}
+
+        def run(argv, **kw):
+            self.ran.append((argv, kw))
+            path = next(x for x in argv if x.startswith("UserKnownHostsFile=")).partition("=")[2]
+            with open(path) as f:
+                self.known = f.read()
+            if accepts:
+                self.replies["system=$(uname"] = self.PROBE
+            return types.SimpleNamespace(returncode=0 if accepts else 1)
+        stdin = io.StringIO(typed)
+        stdin.isatty = lambda: True
+        with mock.patch.object(lab, "on_this_computer", run), mock.patch("sys.stdin", stdin), \
+                mock.patch.object(lab.getpass, "getuser", return_value="local"):
+            return self.call(self.l, "machine", "add", *argv, "--fingerprint", lab.fingerprint(self.KEY))
+
+    def test_add_copies_the_key(self):
+        self.assertEqual(self.add_typing("", "box", "me@box.lan", "--port", "2222"), 0)
+        (argv, kw), = self.ran
+        self.assertEqual((argv[0], argv[-1], kw), ("ssh-copy-id", "me@box.lan", {}))  # its input is the terminal
+        self.assertEqual((argv[argv.index("-i") + 1], argv[argv.index("-p") + 1]), (self.pub, "2222"))
+        self.assertIn("StrictHostKeyChecking=yes", argv)
+        self.assertEqual(self.known, "lab-vm %s\n" % self.KEY)  # the password goes only to the confirmed machine
+        self.assertEqual(self.l.machines.get("box")["user"], "me")
+
+    def test_add_asks_for_the_user(self):
+        for typed, want in (("admin\n", "admin"), ("\n", "local")):
+            self.assertEqual(self.add_typing(typed, "box", user="local"), 0)
+            self.assertEqual(self.l.machines.get("box")["user"], want)
+            self.assertEqual(self.ran[0][0][-1], want + "@box")
+            self.assertEqual(self.sent[-1][4]["user"], want)
+            os.unlink(self.l.machines.path)
+        with self.assertRaisesRegex(lab.LabError, "user name"):
+            self.add_typing("-oProxyCommand=x\n", "box", user="local")
+        self.assertEqual(self.ran, [])
+        for argv, user in ((["box", "local@box"], "local"), (["box"], "fromconfig")):  # known already
+            self.add_typing("", *argv, user=user)
+            self.assertNotIn("User on", self.out.getvalue())
+            os.unlink(self.l.machines.path)
+
+    def test_add_says_what_to_do_if_the_password_fails(self):
+        with self.assertRaisesRegex(lab.LabError, "authorized_keys"):
+            self.add_typing("", "box", "me@box", accepts=False)
+        self.assertEqual(self.l.machines.all(), [])
+
     def test_vm_commands_refuse_machines(self):
         self.add()
         for argv in (["rm", "box", "--force"], ["start", "box"], ["stop", "box"], ["reboot", "box"], ["snap", "box"],

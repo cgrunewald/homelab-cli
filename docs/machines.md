@@ -11,9 +11,12 @@ lab ssh nas
 
 ## Add
 
-Your SSH key must already be on the machine (`ssh-copy-id me@192.0.2.20`), and its SSH
-server needs an ed25519 host key. `lab machine add` takes the user, address and port
-from `~/.ssh/config` where you leave them out. `--port` sets the port.
+If your SSH key is not on the machine yet, `lab machine add` asks for your password there
+and adds the key. If the machine takes no passwords, add the key to its
+`~/.ssh/authorized_keys` yourself first. Its SSH server needs an ed25519 host key.
+
+`lab machine add` takes the user, address and port from `~/.ssh/config` where you leave
+them out, and asks for the user if that does not name one. `--port` sets the port.
 
 It asks you to confirm the machine's SSH fingerprint once, unless your computer already
 trusts it. In a script, use `--fingerprint`. After that `lab` accepts no other key. If

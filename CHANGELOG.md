@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `lab machine add` puts your SSH key on the machine if it is not there yet, asking for your password
+  there, as `lab bootstrap` does for nodes. If you do not say which user to log in as, it asks.
+
 ## 0.6.0 - 2026-12-30
 
 - `lab shutdown` turns off every Proxmox node, and `lab reboot` without a name restarts them. Both

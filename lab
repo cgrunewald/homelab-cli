@@ -2909,13 +2909,23 @@ class Lab:
             if input("Does it match? [y/N] ").strip().lower() not in ("y", "yes"):
                 print("aborted")
                 return 1
+        user = ssh["user"]
+        # ssh falls back to the local name, which may be wrong there.
+        if "@" not in address and user == getpass.getuser() and sys.stdin.isatty():
+            user = input("User on %s [%s]: " % (name, user)).strip() or user
+            if not re.fullmatch(USER, user):
+                raise LabError("invalid user name '%s'" % user)
         m = {"id": str(uuid.uuid4()), "name": name, "type": "machine", "address": address.rpartition("@")[2],
-             "user": ssh["user"], "port": port, "host_key": key, "tags": "", "note": "", "added": []}
-        info = self.probe(m)
+             "user": user, "port": port, "host_key": key, "tags": "", "note": "", "added": []}
+        info, denied = self.probe(m), lambda: "denied" in info.get("error", "").lower()
+        if denied():
+            self.copy_key(m)
+            info = self.probe(m)
         if info["status"] != "online":
-            if "denied" in info["error"].lower():
-                raise LabError("%s did not accept this computer's SSH key; run this, then try again: ssh-copy-id -p %d %s@%s"
-                               % (name, port, m["user"], m["address"]))
+            if denied():
+                raise LabError("%s still does not accept this computer's SSH key. If it takes no passwords, add the text of "
+                               "%s to ~/.ssh/authorized_keys of %s there, then run this again" % (
+                                   name, self.cfg["ssh_pubkeys"][0], user))
             raise LabError("could not log in to %s: %s" % (name, info["error"]))
         if info.get("system") != "Linux":
             raise LabError("%s runs %s; lab works with Linux machines" % (name, info.get("system")))
@@ -2923,6 +2933,24 @@ class Lab:
         print("added %s (%s, %s cores, %s RAM)\nset up tools and logins with: lab provision %s" % (
             name, info.get("os"), info.get("cpus"), human_bytes(info["maxmem"]), name))
         return 0
+
+    def copy_key(self, m):
+        """Put this computer's SSH key on a machine, which asks for the password there."""
+        pub, target = os.path.expanduser(self.cfg["ssh_pubkeys"][0]), "%s@%s" % (m["user"], m["address"])
+        if not sys.stdin.isatty():
+            raise LabError("%s does not have this computer's SSH key. In a terminal, run this again, or: %s" % (
+                m["name"], shlex.join(["ssh-copy-id", "-i", pub, "-p", str(m["port"]), target])))
+        print("%s does not have this computer's SSH key yet. Type the password of %s there to add it." % (
+            m["name"], m["user"]))
+        sys.stdout.flush()
+        with tempfile.TemporaryDirectory(prefix="lab-") as d:
+            # Only the host key that was just confirmed may get the password.
+            known = os.path.join(d, "known_hosts")
+            with open(known, "w") as f:
+                f.write("lab-vm %s\n" % m["host_key"])
+            on_this_computer(["ssh-copy-id", "-f", "-i", pub, "-p", str(m["port"]), "-o", "StrictHostKeyChecking=yes",
+                              "-o", "HostKeyAlias=lab-vm", "-o", "UserKnownHostsFile=" + known,
+                              "-o", "GlobalKnownHostsFile=/dev/null", target])
 
     def probe(self, m):
         """What a machine is and whether it answers."""
@@ -5187,8 +5215,8 @@ HELP = {
              [("lab load", ""), ("lab load --tag dev --json", "for scripts")]),
     "nodes": ("Shows what the running VMs were promised on each node, what is really in use, and how many more "
               "VMs of the default size fit.", [("lab nodes", "")]),
-    "machine": ("Adds a Linux computer that is not a Proxmox VM, such as a desktop or NAS. Your SSH key must already "
-                "be on it. Give it tools and logins with lab provision. Removing one only makes lab forget it and "
+    "machine": ("Adds a Linux computer that is not a Proxmox VM, such as a desktop or NAS. If your SSH key is "
+                "not on it yet, this asks for your password there and adds it. Give it tools and logins with lab provision. Removing one only makes lab forget it and "
                 "takes back its logins.",
                 [("lab machine add nas me@192.0.2.20", ""), ("lab machine ls", ""),
                  ("lab machine rm nas", "")]),
@@ -5460,8 +5488,8 @@ decision: ask the user to do them in their own terminal.
    ```
 6. Try it: `lab new test`, then `lab ssh test -- hostname`. Offer to delete it again.
 
-For Linux computers that are not VMs, no Proxmox is needed. The user first runs
-`ssh-copy-id me@192.0.2.20`:
+For Linux computers that are not VMs, no Proxmox is needed. If your SSH key is
+not on it yet, the user must run `lab machine add` in their own terminal, where it asks for the password:
 
 ```bash
 lab machine add nas me@192.0.2.20      # refuses, and shows the fingerprint
