@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `lab shutdown` turns off every Proxmox node, and `lab reboot` without a name restarts them. Both
+  list what is running, ask you to type `yes`, and shut down all VMs and containers cleanly first.
+  If one does not shut down, every node stays on. `lab reboot` starts again what was running.
 - `echo hi | lab ssh web -- cat` works: what you pipe to a command on a VM reaches it. Before, `lab`
   lost it while it looked up the VM's address.
 

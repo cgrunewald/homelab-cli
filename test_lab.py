@@ -7,6 +7,7 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from unittest import mock
@@ -368,6 +369,7 @@ class NoNodesTest(ConfigTest):
                      ["new", "x", "--node", "pve1"], ["image", "build"], ["image", "ls"], ["bootstrap", "pve1"],
                      ["info", "x"], ["ssh", "x"], ["run", "x", "--", "true"], ["start", "x"], ["stop", "x"], ["rm", "x"],
                      ["resize", "x", "--cores", "2"], ["reboot", "x"], ["snap", "x"], ["tag", "x"], ["note", "x"],
+                     ["shutdown"], ["reboot"],
                      ["provision", "x"], ["cp", "x:a", "b"], ["desktop", "x"], ["info", "x", "--node", "pve1"]):
             with self.subTest(argv):
                 self.assertEqual(self.main(*argv), 1)
@@ -1525,6 +1527,147 @@ class ResizeTest(Base):
         self.assertEqual(self.qm(l), [])
         l = self.make([vm(100, "a"), dict(vm(101, "b"), maxmem=55 << 30)])
         self.call(l, "reboot", "a")  # nothing is waiting
+
+
+class PowerTest(Base):
+    """lab shutdown, and lab reboot without a name."""
+
+    def lab(self, stuck=(), no_return=(), refuse=(), answer="yes", tty=True, locked=0):
+        l = self.make([])
+        self.up = {"pve1": {("qm", 100): "web", ("pct", 200): "dns"}, "pve2": {("qm", 101): "db"}}
+        self.off = {"pve1": {("qm", 102): "old"}, "pve2": {}}
+        self.boots, self.down, self.sent, self.uid = {"pve1": 1, "pve2": 1}, set(), [], "0"
+        self.locked, lock = locked, threading.Lock()
+
+        def run(node, argv, timeout=60, connect_timeout=None):
+            with lock:
+                return answer_node(node, [str(x) for x in argv] if not isinstance(argv, str) else argv)
+
+        def answer_node(node, argv):
+            if node in self.down:
+                return 255, "", "no route to host"
+            s = argv if isinstance(argv, str) else " ".join(argv)
+            if "boot_id" in s:
+                return 0, ("%s\n" % self.uid if "id -u" in s else "") + "boot%d\n" % self.boots[node], ""
+            if s.startswith("pvesh get /nodes/%s/" % node):
+                tool = "qm" if "/qemu" in s else "pct"
+                return 0, json.dumps([{"vmid": i, "name": n, "status": state} for state, d in
+                                      (("running", self.up), ("stopped", self.off))
+                                      for (t, i), n in d[node].items() if t == tool]), ""
+            self.sent.append((node, s))
+            if argv[1] in ("shutdown", "start"):
+                key = argv[0], int(argv[2])
+                if argv[1] == "start" and self.locked:
+                    self.locked -= 1
+                    return 1, "", "cluster not ready - no quorum?"
+                if key[1] in stuck:
+                    return 255, "", "VM quit/powerdown failed - got timeout"
+                a, b = (self.up, self.off) if argv[1] == "shutdown" else (self.off, self.up)
+                b[node][key] = a[node].pop(key)
+            elif node in refuse:
+                return 1, "", "access denied"
+            elif s == "systemctl poweroff" or node in no_return:
+                self.down.add(node)
+            elif s == "systemctl reboot":
+                self.boots[node] += 1
+                self.off[node].update(self.up[node])
+                self.up[node] = {}
+            return 0, "", ""
+
+        l.runner.run = run
+        self.clock = 0.0
+
+        def sleep(n):
+            self.clock += n
+        stdin = io.StringIO(answer + "\n")
+        stdin.isatty = lambda: tty
+        for p in (mock.patch.object(lab.time, "sleep", sleep), mock.patch("sys.stdin", stdin),
+                  mock.patch.object(lab.time, "monotonic", lambda: self.clock)):
+            p.start()
+            self.addCleanup(p.stop)
+        return l
+
+    def power(self):
+        return sorted(x for x in self.sent if x[1].startswith("systemctl"))
+
+    def test_shutdown_stops_guests_before_nodes(self):
+        self.assertEqual(self.call(self.lab(), "shutdown"), 0)
+        self.assertEqual(sorted(self.sent[:3]), [("pve1", "pct shutdown 200 --timeout 120"),
+                                                 ("pve1", "qm shutdown 100 --timeout 120"),
+                                                 ("pve2", "qm shutdown 101 --timeout 120")])
+        self.assertEqual(sorted(self.sent[3:]), [("pve1", "systemctl poweroff"), ("pve2", "systemctl poweroff")])
+        for word in ("pve1", "pve2", "web (100)", "dns (200)", "db (101)"):
+            self.assertIn(word, self.out.getvalue())
+        self.assertNotIn("old", self.out.getvalue())
+
+    def test_only_a_full_yes_counts(self):
+        for command in ("shutdown", "reboot"):
+            for answer in ("y", "", "no", "yes please"):
+                with self.subTest(command=command, answer=answer):
+                    self.assertEqual(self.call(self.lab(answer=answer), command), 1)
+                    self.assertEqual(self.sent, [])
+            with self.assertRaisesRegex(lab.LabError, "terminal"):
+                self.call(self.lab(tty=False), command)
+            self.assertEqual(self.sent, [])
+
+    def test_every_node_must_answer_as_root(self):
+        l = self.lab()
+        self.down.add("pve2")
+        with self.assertRaisesRegex(lab.LabError, "nothing was changed.*pve2"):
+            self.call(l, "shutdown")
+        self.assertEqual(self.sent, [])
+        l = self.lab()
+        self.uid = "1000"
+        with self.assertRaisesRegex(lab.LabError, "root"):
+            self.call(l, "reboot")
+        self.assertEqual(self.sent, [])
+
+    def test_a_stuck_guest_keeps_every_node_on(self):
+        for command in ("shutdown", "reboot"):
+            with self.subTest(command), self.assertRaisesRegex(lab.LabError, r"(?s)no node was.*web \(100\) on pve1.*timeout"):
+                self.call(self.lab(stuck=[100]), command)
+            self.assertEqual(self.power(), [])
+
+    def test_a_guest_started_meanwhile_keeps_every_node_on(self):
+        l = self.lab()
+        run = l.runner.run
+
+        def late(node, argv, **kw):
+            if argv[:2] == ["qm", "shutdown"]:
+                self.up["pve2"][("qm", 103)] = "late"
+            return run(node, argv, **kw)
+        l.runner.run = late
+        with self.assertRaisesRegex(lab.LabError, r"late \(103\)"):
+            self.call(l, "shutdown")
+        self.assertEqual(self.power(), [])
+
+    def test_a_node_that_refuses_is_reported(self):
+        with self.assertRaisesRegex(lab.LabError, "pve2.*access denied"):
+            self.call(self.lab(refuse=["pve2"]), "shutdown")
+        self.assertEqual(self.down, {"pve1"})
+
+    def test_reboot_brings_back_what_was_running(self):
+        l = self.lab(locked=2)
+        with mock.patch.object(l, "push_after_boot") as push:
+            self.assertEqual(self.call(l, "reboot"), 0)
+        self.assertEqual(self.power(), [("pve1", "systemctl reboot"), ("pve2", "systemctl reboot")])
+        self.assertEqual(self.up, {"pve1": {("qm", 100): "web", ("pct", 200): "dns"}, "pve2": {("qm", 101): "db"}})
+        self.assertEqual(self.off["pve1"], {("qm", 102): "old"})
+        self.assertEqual(sorted(c.args[0]["name"] for c in push.call_args_list), ["db", "web"])
+
+    def test_reboot_reports_a_node_that_stays_away(self):
+        with self.assertRaisesRegex(lab.LabError, r"(?s)pve2 did not come back.*db \(101\)"):
+            self.call(self.lab(no_return=["pve2"]), "reboot")
+        self.assertIn(("qm", 100), self.up["pve1"])
+
+    def test_options_need_a_name(self):
+        for more in (["--node", "pve1"], ["--force"]):
+            with self.assertRaisesRegex(lab.LabError, "name"):
+                self.call(self.lab(), "reboot", *more)
+            self.assertEqual(self.sent, [])
+        with self.assertRaises(lab.LabError):
+            self.call(self.lab(), "reboot", "")
+        self.assertEqual(self.power(), [])
 
 
 class InventoryTest(Base):

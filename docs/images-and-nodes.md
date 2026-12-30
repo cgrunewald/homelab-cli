@@ -76,6 +76,26 @@ the pool also limits it to 10% of RAM, at most 16G, as the Proxmox installer doe
 No blank disk? If `pool` names a storage that Proxmox already has, such as
 `local-lvm`, step 1 is skipped.
 
+## Turn everything off, or restart it
+
+```bash
+lab shutdown      # every VM and container, then every node
+lab reboot        # the same, then starts again what was running
+```
+
+Both list the nodes and what runs on them, and go on only if you type `yes`. No option
+answers for you, and without a terminal they refuse. Every configured node must answer first.
+
+VMs and containers get 120 seconds to shut down. If one does not, every node stays on, and
+`lab` names it. What did shut down stays off.
+
+`lab reboot` waits up to 10 minutes for each node. It starts only what was running before,
+and sends VMs their secrets again. After `lab shutdown`, turn the nodes on by hand, then use
+`lab start` for each VM that Proxmox does not start itself.
+
+Run them on a computer that is not one of these VMs: it would go off halfway. Linux
+machines added with `lab machine add` are left alone.
+
 ## Placement and limits
 
 Without `--node`, `lab new` picks the node with the largest share of RAM left, among

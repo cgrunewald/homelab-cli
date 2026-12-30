@@ -44,6 +44,7 @@ Disks can only grow, and on a running VM the filesystem grows with the disk. New
 and RAM need a reboot: `lab resize` asks, and `--reboot` answers yes.
 
 `lab stop` shuts the VM down cleanly. `lab stop api-1 --force` cuts the power.
+`lab reboot` without a name restarts [every node](images-and-nodes.md#turn-everything-off-or-restart-it).
 `lab rm` asks first, then stops the VM hard and deletes its disks. See
 [what it undoes](security.md#what-lab-rm-takes-back).
 

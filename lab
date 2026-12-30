@@ -642,6 +642,10 @@ def fetch_inventory(runner, nodes, verbose=False):
     return vms, node_status
 
 
+def guest_label(g):
+    return "%s (%s)" % (g.get("name") or "no name", g["vmid"])
+
+
 def vm_tags(vm):
     raw = vm.get("tags") or ""
     return sorted({t.strip() for t in re.split(r"[;, ]+", raw) if t.strip()})
@@ -1143,6 +1147,8 @@ main() {
 }
 main </dev/null
 '''
+
+BOOT_ID = ["cat", "/proc/sys/kernel/random/boot_id"]  # another one after each boot
 
 # Prints the newest installed kernel if the node does not run it yet.
 NODE_KERNEL = r'''
@@ -3699,18 +3705,23 @@ class Lab:
         if not reboot:
             print("kernel %s starts after: ssh %s reboot" % (kernel, self.runner.target(node)))
             return 0
-        boot_id = ["cat", "/proc/sys/kernel/random/boot_id"]
-        old = check(self.runner, node, boot_id)
+        old = check(self.runner, node, BOOT_ID)
         self.runner.run(node, ["systemctl", "reboot"], timeout=30)
         eprint("rebooting %s..." % node)
+        if not self.wait_for_boot(node, old):
+            raise LabError("%s did not come back within 10 minutes" % node)
+        print("%s is back, on kernel %s" % (node, check(self.runner, node, ["uname", "-r"]).strip()))
+        return 0
+
+    def wait_for_boot(self, node, old):
+        """Whether the node answers within 10 minutes with another boot ID than old."""
         end = time.monotonic() + 600
         while time.monotonic() < end:
             time.sleep(5)
-            rc, out, _ = self.runner.run(node, boot_id, timeout=15)
-            if rc == 0 and out != old:
-                print("%s is back, on kernel %s" % (node, check(self.runner, node, ["uname", "-r"]).strip()))
-                return 0
-        raise LabError("%s did not come back within 10 minutes" % node)
+            rc, out, _ = self.runner.run(node, BOOT_ID, timeout=15)
+            if rc == 0 and out.strip() != old.strip():
+                return True
+        return False
 
     # ---- keys ----
     def cmd_keys(self, a):
@@ -4929,6 +4940,10 @@ class Lab:
         return 0
 
     def cmd_reboot(self, a):
+        if a.target is None:  # not "", which a script gives when its variable is empty
+            if a.node or a.force:
+                raise LabError("--node and --force need the name of a VM; without a name, lab reboot restarts every node")
+            return self.power_nodes(reboot=True)
         with self.one_at_a_time():
             v = self.find(a.target, a.node)
             # A reboot applies an earlier resize, which may no longer fit.
@@ -4941,6 +4956,145 @@ class Lab:
         print("rebooted %s (%s) on %s" % (v.get("name"), v["vmid"], v["node"]))
         self.push_after_boot(v)
         return 0
+
+    # ---- power of the whole lab ----
+    def cmd_shutdown(self, a):
+        return self.power_nodes(reboot=False)
+
+    def power_nodes(self, reboot):
+        """Shut down every guest, and only then every node: guest commands need the cluster's quorum."""
+        nodes, verb = list(dict.fromkeys(self.cfg["nodes"])), "reboot" if reboot else "shut down"
+        if not nodes:
+            raise LabError(NO_NODES)
+        if not sys.stdin.isatty():
+            raise LabError("nothing was changed; this asks for a typed yes, so run it yourself in a terminal")
+        boots = self.on_each(nodes, self.boot_id_as_root)
+        failed = [str(e) for e in boots.values() if isinstance(e, LabError)]
+        if failed:
+            raise LabError("nothing was changed; every node must be ready first: " + "; ".join(failed))
+        guests = self.running_guests(nodes)
+        print("This will %s every Proxmox node, and all that runs on them:" % verb)
+        for n in nodes:
+            print("  %s: %s" % (n, ", ".join(guest_label(g) for g in guests if g["node"] == n) or "nothing is running"))
+        if input("Type yes to %s all of it: " % verb).strip().lower() != "yes":
+            print("aborted")
+            return 1
+        with self.one_at_a_time():
+            self.stop_guests(nodes, guests)
+            LOG.info("%s: %s" % (verb, ", ".join(nodes)))
+            errors = self.on_each(nodes, lambda n: self.power_node(n, reboot))
+        going = [n for n in nodes if not errors[n]]
+        if going:
+            eprint("waiting for %s to %s..." % (", ".join(going), "come back" if reboot else "go off"))
+        if reboot:
+            errors.update(self.on_each(going, lambda n: None if self.wait_for_boot(n, boots[n]) else
+                                       "%s did not come back within 10 minutes" % n))
+            back = [n for n in going if not errors[n]]
+            # A node that refused is still on, so its guests can start again too.
+            on = [n for n in nodes if n in back or n not in going]
+            started = self.on_each(on, lambda n: self.start_guests(n, [g for g in guests if g["node"] == n]))
+            for n in back:
+                print("%s is back" % n)
+            still_off = {guest_label(g): e for n in on for g, e in started[n]}
+            still_off.update({guest_label(g): "%s is away" % g["node"] for g in guests if g["node"] not in on})
+            for g in guests:
+                if guest_label(g) not in still_off:
+                    print("started %s on %s" % (guest_label(g), g["node"]))
+                    if g["tool"] == "qm":
+                        self.push_after_boot(g)
+            if still_off:
+                errors["guests"] = "still off: " + "; ".join("%s: %s" % x for x in still_off.items())
+        else:
+            errors.update(self.on_each(going, self.wait_until_off))
+            for n in going:
+                if not errors[n]:
+                    print("%s is off" % n)
+        failed = [str(e) for e in errors.values() if e]
+        if failed:
+            raise LabError("\n".join(failed))
+        return 0
+
+    @staticmethod
+    def on_each(items, do):
+        """{item: what do(item) returns, or its LabError}, all at the same time."""
+        def one(x):
+            try:
+                return do(x)
+            except LabError as e:
+                return e
+        # sshd refuses some logins when more than 10 arrive at once.
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+            return dict(zip(items, ex.map(one, items)))
+
+    def boot_id_as_root(self, node):
+        uid, _, boot = check(self.runner, node, "id -u; " + shlex.join(BOOT_ID), timeout=30).partition("\n")
+        if uid.strip() != "0":
+            raise LabError("lab must log in to %s as root; set 'User root' for it in ~/.ssh/config" % node)
+        return boot
+
+    def running_guests(self, nodes):
+        """VMs and containers, asked from each node itself: the cluster's list lags behind."""
+        def of(node):
+            return [dict(g, node=node, vmid=int(g["vmid"]), tool=tool) for what, tool in (("qemu", "qm"), ("lxc", "pct"))
+                    for g in remote_json(self.runner, node, ["pvesh", "get", "/nodes/%s/%s" % (node, what),
+                                                             "--output-format", "json"]) or []
+                    if g.get("status") == "running"]
+        found = self.on_each(nodes, of)
+        for x in found.values():
+            if isinstance(x, LabError):
+                raise x
+        return [g for n in nodes for g in sorted(found[n], key=lambda g: g["vmid"])]
+
+    def stop_guests(self, nodes, guests):
+        """Raises, with every node still on, unless nothing runs any more."""
+        def stop(i):
+            g = guests[i]
+            check(self.runner, g["node"], [g["tool"], "shutdown", str(g["vmid"]), "--timeout", "120"], timeout=180)
+            print("shut down %s on %s" % (guest_label(g), g["node"]))
+        if guests:
+            eprint("shutting down %d VMs and containers..." % len(guests))
+        errors = {(guests[i]["node"], guests[i]["vmid"]): e for i, e in self.on_each(range(len(guests)), stop).items()}
+        try:
+            left = self.running_guests(nodes)
+        except LabError as e:
+            raise LabError("no node was turned off, because lab could not check that everything stopped: %s" % e)
+        if left:
+            raise LabError("no node was turned off, because these still run:\n%s\nStop them, then run this again. "
+                           "What did shut down stays off. To cut the power of a VM: lab stop <name> --force" % "\n".join(
+                               "  %s on %s%s" % (guest_label(g), g["node"], ": %s" % e if e else "")
+                               for g in left for e in [errors.get((g["node"], g["vmid"]))]))
+
+    def power_node(self, node, reboot):
+        """What went wrong, or None. 255 may just be the connection that ended with the node."""
+        rc, out, err = self.runner.run(node, ["systemctl", "reboot" if reboot else "poweroff"], timeout=30)
+        return None if rc in (0, 255) else "%s is still on: %s" % (node, err.strip() or out.strip() or "exit %s" % rc)
+
+    def wait_until_off(self, node):
+        end, missed = time.monotonic() + 300, 0
+        while time.monotonic() < end:
+            time.sleep(5)
+            missed = missed + 1 if self.runner.run(node, ["true"], timeout=15)[0] else 0
+            if missed == 2:  # one may be a hiccup of the network
+                return None
+        return "%s still answers after 5 minutes; look at its console" % node
+
+    def start_guests(self, node, guests):
+        """[(guest, why it is not running)]. Right after a boot there may be no quorum yet, and Proxmox
+        starts some guests itself, so this tries for 5 minutes."""
+        end, errors = time.monotonic() + 300, {}
+        while guests:
+            try:
+                running = {g["vmid"] for g in self.running_guests([node])}
+                guests = [g for g in guests if g["vmid"] not in running]
+                for g in guests:
+                    rc, out, err = self.runner.run(node, [g["tool"], "start", str(g["vmid"])], timeout=120)
+                    errors[g["vmid"]] = (err.strip() or out.strip() or "exit %s" % rc) if rc else "it stopped again"
+            except LabError as e:
+                errors.update({g["vmid"]: str(e) for g in guests})
+            if not guests or time.monotonic() >= end:
+                break
+            time.sleep(5)
+        return [(g, errors[g["vmid"]]) for g in guests]
 
     # ---- snap ----
     def cmd_snap(self, a):
@@ -5013,7 +5167,7 @@ class Lab:
 COMMAND_GROUPS = (
     ("Set up", ("init", "image", "bootstrap", "machine", "completion")),
     ("Look around", ("ls", "load", "info", "nodes")),
-    ("Make and change VMs", ("new", "resize", "snap", "start", "stop", "reboot", "rm")),
+    ("Make and change VMs", ("new", "resize", "snap", "start", "stop", "reboot", "shutdown", "rm")),
     ("Work on VMs and machines", ("ssh", "run", "cp", "desktop", "tag", "note")),
     ("Tools, logins and secrets", ("provision", "upgrade", "keys", "secrets")),
     ("Claude and Codex sessions", ("agent",)),
@@ -5086,8 +5240,16 @@ HELP = {
     "note": ("Shows the note of a VM or machine, or replaces it with the text you give.",
              [("lab note web", "show"), ("lab note web \"runs the demo until June\"", ""), ("lab note web --clear", "")]),
     "start": ("Starts a VM, if its node has room for it.", [("lab start web", "")]),
-    "reboot": ("Reboots a VM. This ends anything running on it, and applies new cores and RAM.",
-               [("lab reboot web", "")]),
+    "reboot": ("Reboots a VM. This ends anything running on it, and applies new cores and RAM. Without a name it "
+               "restarts every Proxmox node: it lists what runs there, asks you to type yes, shuts all of it down "
+               "cleanly, reboots the nodes, and starts again what was running. If a VM or container does not shut "
+               "down, no node is rebooted.",
+               [("lab reboot web", "one VM, without asking"), ("lab reboot", "every node; asks first")]),
+    "shutdown": ("Turns off every Proxmox node. It lists what runs there, asks you to type yes, shuts down all VMs and "
+                 "containers cleanly, and then the nodes. If one does not shut down, every node stays on. Run it on a "
+                 "computer that is not one of those VMs. Afterwards, turn the nodes on by hand, and start VMs with: "
+                 "lab start",
+                 [("lab shutdown", "")]),
     "stop": ("Shuts a VM down cleanly. With --force it cuts the power.",
              [("lab stop web", ""), ("lab stop web --force", "if it does not react")]),
     "snap": ("Manages snapshots of a VM's disk. A rollback does not ask. It loses everything since the "
@@ -5108,7 +5270,7 @@ HELP = {
 }
 ARGUMENT_HELP = {
     "target": "name of a VM or machine, or a VMID", "rm target": "name of a VM, or a VMID", "start target": "name of a VM, or a VMID",
-    "stop target": "name of a VM, or a VMID", "reboot target": "name of a VM, or a VMID",
+    "stop target": "name of a VM, or a VMID", "reboot target": "name of a VM, or a VMID; without it, every Proxmox node",
     "resize target": "name of a VM, or a VMID", "snap target": "name of a VM, or a VMID", "new name": "name of the new VM", "node": "name of the Proxmox node",
     "machine action": "what to do (default: ls)", "machine name": "what to call the machine",
     "image action": "what to do", "keys action": "what to do (default: ls)", "keys provider": "kind of login",
@@ -5163,9 +5325,11 @@ is no server and no API to call: run the command. This text is for lab @VERSION@
 2. A VM that you did not make may hold someone's work. Ask the user before you change it, and
    always before `rm`, `stop`, `reboot`, `resize --reboot`, `snap rollback` and `snap rm`. `rm`
    cannot be undone, and a rollback loses everything since the snapshot. `lab` makes no backups.
-3. **`stop`, `reboot`, `snap rollback` and `snap rm` never ask: they act at once.** `rm`, `machine`,
+3. **`stop`, `reboot <name>`, `snap rollback` and `snap rm` never ask: they act at once.** `rm`, `machine`,
    `bootstrap` and `init` refuse without a terminal, and name the option that says yes. Add it only if
-   the user agreed to exactly that.
+   the user agreed to exactly that. `lab shutdown`, and `lab reboot` without a name, turn off or
+   restart **every Proxmox node**. They need a typed yes in a terminal, and no option replaces it:
+   leave them to the user. Never answer for them.
 4. If a node has no room, choose another node or a smaller size, or ask. `--force`
    overloads the node for every VM on it.
 5. Never read or print logins and secrets, such as the files in `~/.config/lab/keys`. If a
@@ -5572,9 +5736,9 @@ def build_parser():
     target_opts(s)
     s.add_argument("--clear", action="store_true", help="delete the note")
 
-    for name, hlp in (("start", "start a VM"), ("reboot", "reboot a VM")):
+    for name, hlp in (("start", "start a VM"), ("reboot", "reboot a VM, or every Proxmox node")):
         s = sub.add_parser(name, help=hlp)
-        s.add_argument("target")
+        s.add_argument("target", nargs="?" if name == "reboot" else None)
         target_opts(s)
         s.add_argument("--force", action="store_true", help=name + " it even if the node has no room")
 
@@ -5582,6 +5746,8 @@ def build_parser():
     s.add_argument("target")
     target_opts(s)
     s.add_argument("--force", action="store_true", help="hard stop (qm stop)")
+
+    sub.add_parser("shutdown", help="shut down every VM, then every Proxmox node")
 
     s = sub.add_parser("snap", help="take, list, restore or delete snapshots")
     s.add_argument("target")
@@ -5696,7 +5862,7 @@ complete -o nosort -F _lab lab 2>/dev/null || complete -F _lab lab
 }
 
 # After these, the saved VM list is out of date.
-CHANGES_VMS = {"new", "resize", "image", "bootstrap", "provision", "tag", "start", "stop", "reboot", "snap", "rm"}
+CHANGES_VMS = {"new", "resize", "image", "bootstrap", "provision", "tag", "start", "stop", "reboot", "shutdown", "snap", "rm"}
 CACHE_FRESH = 15  # seconds; an older list is still used, but refreshed in the background
 
 ACTION_HELP = {

@@ -134,7 +134,7 @@ Before you use the `lab` command, run `lab --cli` and follow it.
 | Set up | `lab init`, `lab bootstrap`, `lab image build`, `lab image ls`, `lab completion` |
 | Look | `lab ls`, `lab load`, `lab info`, `lab nodes` |
 | Make and change VMs | `lab new`, `lab resize`, `lab snap`, `lab rm` |
-| Power | `lab start`, `lab stop`, `lab reboot` |
+| Power | `lab start`, `lab stop`, `lab reboot`, `lab shutdown` |
 | Label | `lab tag`, `lab note` |
 | Work on them | `lab ssh`, `lab run`, `lab cp`, `lab desktop` |
 | Tools and logins | `lab provision`, `lab upgrade`, `lab keys`, `lab secrets` |
