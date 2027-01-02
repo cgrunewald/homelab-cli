@@ -61,6 +61,24 @@ lab secrets push nas
 This needs "lingering", or the secrets would vanish when you log out. `lab` turns it on
 if the machine allows it, and otherwise prints the command to run there.
 
+## Let it log in to the nodes
+
+```bash
+lab machine authorize nas                # every Proxmox node
+lab machine authorize nas --node pve1    # only this one
+```
+
+This puts the machine's own key, `~/.ssh/id_ed25519.pub`, on the nodes, and then tries the
+login from the machine. It prints the `ssh` command to use there, or why it does not work.
+**Whoever uses that account on the machine is then root on the nodes**, so it asks first;
+`--yes` skips that. It is safe to run again.
+
+The machine must reach the nodes over the network itself. `lab` does not change its
+`~/.ssh/config` or `known_hosts`, so `ssh` asks about each node's host key the first time.
+
+To undo it, delete the line that ends in `me@nas` from `/root/.ssh/authorized_keys` on each
+node. `lab machine rm` does not do that, but names the nodes.
+
 ## Copy
 
 When a copy involves a machine and the two sides cannot connect, `lab cp` sends the data

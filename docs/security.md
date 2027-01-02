@@ -79,6 +79,8 @@ Changing the node itself:
   changes the package repositories and **upgrades every package**. It shows the plan and
   asks first, unless you pass `--yes`. See
   [a new node](images-and-nodes.md#a-new-proxmox-node).
+- `lab machine authorize` adds a machine's SSH key, which makes that machine root on the node.
+  It asks first, unless you pass `--yes`.
 
 `lab run` and `lab ssh` run what you type, also on nodes.
 
@@ -126,7 +128,8 @@ VMs deleted on Proxmox's web page skip all of this, and their SSH key stays on G
 Look for keys named `lab/...` in your GitHub settings.
 
 `lab machine rm` removes the logins, secrets and shell setup from the machine, and its SSH
-key from GitHub if `lab` added it. See [machines](machines.md#remove).
+key from GitHub if `lab` added it. It does not take a key back that
+`lab machine authorize` put on nodes, but names the nodes. See [machines](machines.md#remove).
 
 ## If a VM is compromised
 

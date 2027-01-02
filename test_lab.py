@@ -5,6 +5,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -1910,6 +1911,84 @@ class MachineTest(Base):
             self.add_typing("", "box", "me@box", accepts=False)
         self.assertEqual(self.l.machines.all(), [])
 
+    def authorize(self, *argv, nodes=None, login=(0, "", "")):
+        """machine authorize, with what each node answers and what the machine's own login there gives."""
+        if not self.l.machines.get("box"):
+            self.add()
+        self.ran, self.sent = [], []
+        self.replies["BatchMode=yes"] = login
+        answers = dict({"pve1": (0, "added\n", ""), "pve2": (0, "added\n", "")}, **(nodes or {}))
+
+        def run(node, argv, **kw):
+            self.ran.append((node, argv))
+            return answers[node]
+        with mock.patch.object(self.l.runner, "run", run):
+            return self.call(self.l, "machine", "authorize", *argv)
+
+    def test_authorize_puts_its_key_on_every_node(self):
+        self.assertEqual(self.authorize("box", "--yes"), 0)
+        self.assertEqual([(n, argv[-2:]) for n, argv in self.ran],
+                         [(n, ["ssh-ed25519 BOXKEY", "me@box"]) for n in ("pve1", "pve2")])
+        self.assertIn("added the key of box to pve1", self.out.getvalue())
+        self.assertIn("ssh me@10.0.0.5", self.out.getvalue())  # the address, as the name may mean nothing there
+        self.assertEqual(self.l.machines.get("box")["nodes"], ["pve1", "pve2"])
+
+    def test_authorize_one_node(self):
+        self.authorize("box", "--node", "pve2", "--yes", nodes={"pve2": (0, "present\n", "")})
+        self.assertEqual([n for n, _ in self.ran], ["pve2"])
+        self.assertIn("pve2 already has the key of box", self.out.getvalue())
+
+    def test_authorize_asks_first(self):
+        with mock.patch("sys.stdin", io.StringIO("y\n")), self.assertRaisesRegex(lab.LabError, "--yes"):
+            self.authorize("box")
+        self.assertEqual(self.ran, [])
+        with mock.patch("sys.stdin", mock.Mock(isatty=lambda: True)), mock.patch("builtins.input", return_value="n"):
+            self.assertEqual(self.authorize("box"), 1)
+        self.assertEqual(self.ran, [])
+
+    def test_authorize_refuses(self):
+        for argv, why in ((["nope", "--yes"], "no machine named"), (["box", "--node", "pve9", "--yes"], "not one of"),
+                          (["--yes"], "usage")):
+            with self.assertRaisesRegex(lab.LabError, why):
+                self.authorize(*argv)
+        for key, why in (("", "lab provision box"), ("command=\"x\" ssh-ed25519 K\n", "not an ed25519")):
+            self.replies["id_ed25519.pub"] = key
+            with self.assertRaisesRegex(lab.LabError, why):
+                self.authorize("box", "--yes")
+            self.assertEqual(self.ran, [])
+
+    def test_authorize_goes_on_if_a_node_fails(self):
+        self.assertEqual(self.authorize("box", "--yes", nodes={"pve1": (255, "", "no route")}), 1)
+        self.assertIn("pve1: no route", self.err.getvalue())
+        self.assertIn("added the key of box to pve2", self.out.getvalue())
+        self.assertEqual(self.l.machines.get("box")["nodes"], ["pve2"])
+
+    def test_authorize_says_if_the_machine_cannot_log_in(self):
+        self.assertEqual(self.authorize("box", "--yes", login=(255, "", "ssh: connect: timed out")), 1)
+        self.assertIn("box cannot log in to pve1", self.err.getvalue())
+        self.assertIn("timed out", self.err.getvalue())
+
+    def test_rm_names_the_nodes_that_still_have_its_key(self):
+        self.authorize("box", "--yes")
+        self.call(self.l, "machine", "rm", "box", "--force")
+        self.assertIn("still log in to pve1, pve2", self.err.getvalue())
+
+    def test_authorize_script(self):
+        """The real script: it keeps the symlink Proxmox has there, ends an open last line, and adds once."""
+        home, real = os.path.join(self.dir, "home"), os.path.join(self.dir, "shared")
+        os.makedirs(os.path.join(home, ".ssh"))
+        with open(real, "w") as f:
+            f.write("#ssh-ed25519 BOXKEY off\nssh-rsa OLD root@pve1")
+        link = os.path.join(home, ".ssh", "authorized_keys")
+        os.symlink(real, link)
+        for want in ("added\n", "present\n"):
+            p = subprocess.run(["bash", "-c", lab.NODE_AUTHORIZE, "authorize", "ssh-ed25519 BOXKEY", "me@box"],
+                               env=dict(os.environ, HOME=home), stdout=subprocess.PIPE, text=True, check=True)
+            self.assertEqual(p.stdout, want)
+        self.assertTrue(os.path.islink(link))
+        with open(real) as f:
+            self.assertEqual(f.read(), "#ssh-ed25519 BOXKEY off\nssh-rsa OLD root@pve1\nssh-ed25519 BOXKEY me@box\n")
+
     def test_vm_commands_refuse_machines(self):
         self.add()
         for argv in (["rm", "box", "--force"], ["start", "box"], ["stop", "box"], ["reboot", "box"], ["snap", "box"],
@@ -2076,6 +2155,8 @@ class MachineTest(Base):
         self.assertEqual(tab("ssh", ""), ["api", "box", "pve1", "pve2"])
         self.assertEqual(tab("rm", ""), ["api"])
         self.assertEqual(tab("machine", "rm", ""), ["box"])
+        self.assertEqual(tab("machine", "authorize", ""), ["box"])
+        self.assertEqual(tab("machine", "authorize", "box", "--node", ""), ["pve1", "pve2"])
         self.assertEqual(tab("cp", ""), ["api:", "box:"])
         self.assertEqual(tab("ls", "--type", ""), ["vm", "machine", "template"])
 

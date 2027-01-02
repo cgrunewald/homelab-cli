@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `lab machine authorize nas` puts the SSH key of a Linux machine on every Proxmox node, or on the one in
+  `--node`, so that the machine can log in there. It asks first, and tries the login from the machine.
+
 ## 0.7.0 - 2026-12-30
 
 - `lab machine add` puts your SSH key on the machine if it is not there yet, asking for your password

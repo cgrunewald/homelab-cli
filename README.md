@@ -138,7 +138,7 @@ Before you use the `lab` command, run `lab --cli` and follow it.
 | Label | `lab tag`, `lab note` |
 | Work on them | `lab ssh`, `lab run`, `lab cp`, `lab desktop` |
 | Tools and logins | `lab provision`, `lab upgrade`, `lab keys`, `lab secrets` |
-| Other Linux machines | `lab machine ls`, `lab machine add`, `lab machine rm` |
+| Other Linux machines | `lab machine ls`, `lab machine add`, `lab machine authorize`, `lab machine rm` |
 | Claude and Codex sessions | `lab agent start`, `lab agent ls`, `lab agent events`, `lab agent send`, `lab agent wait`, `lab agent stop`, `lab agent rm` |
 
 A VM is named by its name or its VMID.

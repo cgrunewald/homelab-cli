@@ -1342,6 +1342,18 @@ echo "disk_kb=$(df -Pk "$HOME" | awk 'NR==2 {print $2}')"
 echo "uptime=$(cut -d. -f1 /proc/uptime)"
 '''
 
+# Lets a key log in to a node. Proxmox keeps the file in /etc/pve, behind a symlink, so it is only appended to.
+NODE_AUTHORIZE = r'''
+set -e
+umask 077
+f=~/.ssh/authorized_keys
+mkdir -p ~/.ssh
+if grep -v '^#' "$f" 2>/dev/null | grep -qF -- "$1"; then echo present; exit; fi
+if [ -s "$f" ] && [ -n "$(tail -c1 "$f")" ]; then echo >> "$f"; fi
+printf '%s %s\n' "$1" "$2" >> "$f"
+echo added
+'''
+
 PART_LINE = re.compile(r"^(.*?) *#:(!?)(\w+)\n", re.M)
 
 
@@ -2855,8 +2867,8 @@ class Lab:
         if a.action == "ls":
             return self.cmd_ls(argparse.Namespace(type="machine", all=False, tag=None, node=None, ips=False, json=False))
         if not a.name:
-            raise LabError("usage: lab machine %s" % ("add <name> [user@host]" if a.action == "add" else "rm <name>"))
-        return self.add_machine(a) if a.action == "add" else self.remove_machine(a)
+            raise LabError("usage: lab machine %s" % ("add <name> [user@host]" if a.action == "add" else a.action + " <name>"))
+        return {"add": self.add_machine, "rm": self.remove_machine, "authorize": self.authorize_machine}[a.action](a)
 
     def scan_host_key(self, host, port):
         """(key the machine shows now, keys this computer already trusts for it)"""
@@ -2969,6 +2981,62 @@ class Lab:
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(16, len(machines)))) as ex:
             return [dict(m, **info) for m, info in zip(machines, ex.map(self.probe, machines))]
 
+    def authorize_machine(self, a):
+        """Let a machine log in to the Proxmox nodes with its own SSH key."""
+        m = self.machines.get(a.name)
+        if not m:
+            raise LabError("no machine named '%s'" % a.name)
+        name, nodes = m["name"], [a.node] if a.node else self.cfg["nodes"]
+        if not nodes:
+            raise LabError("no Proxmox nodes are configured; add them with: lab init")
+        if a.node and a.node not in self.cfg["nodes"]:
+            raise LabError("%s is not one of the configured nodes: %s" % (a.node, ", ".join(self.cfg["nodes"])))
+        run = self.connect(m)
+        key = " ".join(run("reading the SSH key", "cat ~/.ssh/id_ed25519.pub 2>/dev/null || true").split()[:2])
+        if not key:
+            raise LabError("%s has no key ~/.ssh/id_ed25519.pub; to make one, run: lab provision %s" % (name, name))
+        if not re.fullmatch(r"ssh-ed25519 [A-Za-z0-9+/=]+", key):
+            raise LabError("~/.ssh/id_ed25519.pub on %s is not an ed25519 public key" % name)
+        if not a.yes:
+            if not sys.stdin.isatty():
+                raise LabError("pass --yes to let %s log in to %s without confirmation" % (name, ", ".join(nodes)))
+            print("%s@%s will be able to log in to %s, with full control of every VM there." % (
+                m["user"], name, ", ".join(nodes)))
+            if input("Continue? [y/N] ").strip().lower() not in ("y", "yes"):
+                print("aborted")
+                return 1
+        failed = False
+        for node in nodes:  # one at a time: in a cluster they share the file
+            rc, out, err = self.runner.run(node, ["bash", "-c", NODE_AUTHORIZE, "authorize", key, "%s@%s" % (m["user"], name)])
+            if rc != 0:
+                failed = True
+                eprint("lab: warning: %s: %s" % (node, (err.strip().splitlines() or ["exit %s" % rc])[-1]))
+                continue
+            m["nodes"] = sorted({node, *m.get("nodes", [])})
+            self.machines.save(m)
+            print("%s already has the key of %s" % (node, name) if out.strip() == "present"
+                  else "added the key of %s to %s" % (name, node))
+            failed |= not self.try_login(m, node)
+        return int(failed)
+
+    def try_login(self, m, node):
+        """Whether the machine can log in to the node; says how, or why not."""
+        ssh = self.ssh_settings(self.runner.target(node))
+        login = ["%s@%s" % (ssh["user"], ssh["hostname"])]
+        if ssh["port"] != "22":
+            login = ["-p", ssh["port"]] + login
+        # Only a test, so the machine does not learn the node's host key from it.
+        rc, _, err = self.on(m, m["address"], m["host_key"], shlex.join(
+            ["ssh", "-i", ".ssh/id_ed25519", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=no",
+             "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR"] + login + ["true"]), timeout=20)
+        command = shlex.join(["ssh"] + login)
+        if rc != 0:
+            eprint("lab: warning: %s has the key, but %s cannot log in to %s with \"%s\": %s" % (
+                node, m["name"], node, command, (err.strip().splitlines() or ["exit %s" % rc])[-1]))
+            return False
+        print("  on %s, use: %s" % (m["name"], command))
+        return True
+
     def remove_machine(self, a):
         m = self.machines.get(a.name)
         if not m:
@@ -3019,6 +3087,9 @@ class Lab:
         print("removed %s from lab" % m["name"])
         if left:
             eprint("lab: warning: still on %s: %s" % (m["name"], ", ".join(left)))
+        if m.get("nodes"):
+            eprint("lab: warning: %s can still log in to %s; to stop that, delete the line that ends in %s@%s from "
+                   "/root/.ssh/authorized_keys there" % (m["name"], ", ".join(m["nodes"]), m["user"], m["name"]))
         return 0
 
     # ---- completion ----
@@ -5216,9 +5287,11 @@ HELP = {
     "nodes": ("Shows what the running VMs were promised on each node, what is really in use, and how many more "
               "VMs of the default size fit.", [("lab nodes", "")]),
     "machine": ("Adds a Linux computer that is not a Proxmox VM, such as a desktop or NAS. If your SSH key is "
-                "not on it yet, this asks for your password there and adds it. Give it tools and logins with lab provision. Removing one only makes lab forget it and "
-                "takes back its logins.",
+                "not on it yet, this asks for your password there and adds it. Give it tools and logins with lab provision. \"authorize\" puts "
+                "the machine's own SSH key on the Proxmox nodes, so that it can log in there as root. Removing one only "
+                "makes lab forget it and takes back its logins.",
                 [("lab machine add nas me@192.0.2.20", ""), ("lab machine ls", ""),
+                 ("lab machine authorize nas", "let it log in to every node"),
                  ("lab machine rm nas", "")]),
     "info": ("Shows the size, use, addresses, tags, note and snapshots of one VM or machine.",
              [("lab info web", ""), ("lab info 101 --json", "by VMID, for scripts")]),
@@ -5330,6 +5403,7 @@ USAGE = {
        lab keys rm github|claude|codex [name]""",
     "machine": """lab machine [ls]
        lab machine add <name> [user@host] [--port PORT] [--fingerprint FP]
+       lab machine authorize <name> [--node NODE] [--yes]
        lab machine rm <name> [--force]""",
     "snap": """lab snap <vm> [ls] [--json]
        lab snap <vm> create <snapshot> [--desc DESC]
@@ -5502,6 +5576,9 @@ the home directory there, without `sudo`, but it copies the logins that are on: 
 is somebody's computer, not a throwaway VM: do not stop services or install system packages there
 unless the user asks. `lab rm` refuses machines; `lab machine rm nas` makes `lab` forget one.
 
+`lab machine authorize nas` puts the machine's own SSH key on every Proxmox node, or the one in `--node`.
+That makes it root there, over every VM: add `--yes` only if the user agreed to exactly that.
+
 A freshly installed Proxmox node can be set up with `lab bootstrap`. It upgrades every package and
 may reboot, so show the user its plan first; without `--yes` it only prints it.
 
@@ -5636,12 +5713,14 @@ def build_parser():
     s = sub.add_parser("nodes", help="show how much room each Proxmox node has")
     s.add_argument("--json", action="store_true", help="JSON output")
 
-    s = sub.add_parser("machine", help="add, list or remove Linux machines that are not VMs")
-    s.add_argument("action", nargs="?", default="ls", choices=["ls", "add", "rm"])
+    s = sub.add_parser("machine", help="add, list, authorize or remove Linux machines that are not VMs")
+    s.add_argument("action", nargs="?", default="ls", choices=["ls", "add", "authorize", "rm"])
     s.add_argument("name", nargs="?")
     s.add_argument("address", nargs="?", help="user@host, if the name is not enough to reach it (add)")
     s.add_argument("--port", type=int, help="SSH port (add; default 22 or ~/.ssh/config)")
     s.add_argument("--fingerprint", help="trust this host key without asking (add)")
+    s.add_argument("--node", help="only this Proxmox node (authorize; default: all)")
+    s.add_argument("--yes", action="store_true", help="do not ask for confirmation (authorize)")
     s.add_argument("--force", action="store_true", help="do not ask for confirmation (rm)")
 
     s = sub.add_parser("info", help="show one VM or machine in detail")
@@ -5905,7 +5984,8 @@ ACTION_HELP = {
     "agent": {"start": "start a session", "ls": "list sessions", "events": "show what it did, or is doing (-f)",
               "send": "give it another prompt", "wait": "wait for it, then print its answer", "stop": "stop it now",
               "rm": "delete the record of a session"},
-    "machine": {"ls": "list machines", "add": "add a Linux machine", "rm": "forget one and take back its logins"},
+    "machine": {"ls": "list machines", "add": "add a Linux machine",
+                "authorize": "let one log in to the Proxmox nodes", "rm": "forget one and take back its logins"},
     "completion": {"fish": "", "zsh": "", "bash": ""},
 }
 TYPE_HELP = {"vm": "Proxmox VMs", "machine": "other Linux machines", "template": "VM images"}
@@ -6156,7 +6236,7 @@ class Completer:
                           ("--skip-git-repo-check", "run outside a git repository")]}.get(typed[0], [])
 
     def machine_name(self, cur):
-        return self.machines() if self.pos[0] == "rm" else []
+        return self.machines() if self.pos[0] in ("authorize", "rm") else []
 
     tag_target = note_target = info_target
 
