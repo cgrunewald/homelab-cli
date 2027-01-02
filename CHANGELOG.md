@@ -3,7 +3,10 @@
 ## Unreleased
 
 - `lab machine authorize nas` puts the SSH key of a Linux machine on every Proxmox node, or on the one in
-  `--node`, so that the machine can log in there. It asks first, and tries the login from the machine.
+  `--node`, so that the machine can log in there. It asks first, makes `ssh pve1` work on
+  the machine, and tries it.
+- `lab provision` warns if a Linux machine cannot reach the Proxmox nodes or look up their names, and
+  says so if Tailscale there ignores shared networks.
 
 ## 0.7.0 - 2026-12-30
 

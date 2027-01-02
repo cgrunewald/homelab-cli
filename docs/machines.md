@@ -68,16 +68,34 @@ lab machine authorize nas                # every Proxmox node
 lab machine authorize nas --node pve1    # only this one
 ```
 
-This puts the machine's own key, `~/.ssh/id_ed25519.pub`, on the nodes, and then tries the
-login from the machine. It prints the `ssh` command to use there, or why it does not work.
+This puts the machine's own key, `~/.ssh/id_ed25519.pub`, on the nodes. On the machine it adds
+each node to `~/.ssh/config`, with the address and user that your computer uses, and the host
+key your computer trusts to `~/.ssh/known_hosts`. Entries of your own stay as they are. Then it
+tries `ssh pve1` there, and says if that does not work.
+
 **Whoever uses that account on the machine is then root on the nodes**, so it asks first;
 `--yes` skips that. It is safe to run again.
 
-The machine must reach the nodes over the network itself. `lab` does not change its
-`~/.ssh/config` or `known_hosts`, so `ssh` asks about each node's host key the first time.
+The machine must reach the nodes [over the network](#network) itself.
 
 To undo it, delete the line that ends in `me@nas` from `/root/.ssh/authorized_keys` on each
 node. `lab machine rm` does not do that, but names the nodes.
+
+## Network
+
+`lab provision` also checks that the machine can connect to each node, and can look up the
+names, such as `pve1.lan`, that work on your computer. If not, it warns, and goes on.
+
+A machine in another place can use Tailscale, if a device at home shares that network and
+Tailscale's DNS settings send your domain to the router. On Linux, Tailscale ignores shared
+networks until you run this on the machine:
+
+```bash
+sudo tailscale set --accept-routes
+```
+
+`lab` prints that command, but does not run it. If the machine is sometimes on the home
+network itself, its traffic there may then go through Tailscale too.
 
 ## Copy
 

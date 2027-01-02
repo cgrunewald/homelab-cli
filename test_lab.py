@@ -5,6 +5,7 @@ import io
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -75,6 +76,9 @@ class FakeRunner:
 
     def address(self, node):
         return "192.0.2.11"
+
+    def domain_name(self, node):
+        return None
 
     def script(self, node, script, timeout=0):
         self.scripts.append((node, script))
@@ -1807,6 +1811,11 @@ class RouteTest(unittest.TestCase):
         self.assertEqual(self.route({}, last="10.0.0.2")[0], want("10.0.0.2"))
         self.assertEqual(self.route({})[:2], ([], None))
 
+    def test_domain_name_is_one_that_works_here(self):
+        for domain, names, want in (("lan", {"pve1.lan": "10.0.0.1"}, "pve1.lan"), ("lan", {}, None), (None, {}, None)):
+            with mock.patch.object(lab, "lookup", names.get):
+                self.assertEqual(lab.Runner({"domain": domain}).domain_name("pve1"), want)
+
 
 class MachineTest(Base):
     KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
@@ -1916,6 +1925,8 @@ class MachineTest(Base):
         if not self.l.machines.get("box"):
             self.add()
         self.ran, self.sent = [], []
+        self.l.known_keys = lambda host, port: [self.KEY]
+        self.replies.setdefault("NODE=", "added\n")
         self.replies["BatchMode=yes"] = login
         answers = dict({"pve1": (0, "added\n", ""), "pve2": (0, "added\n", "")}, **(nodes or {}))
 
@@ -1930,7 +1941,7 @@ class MachineTest(Base):
         self.assertEqual([(n, argv[-2:]) for n, argv in self.ran],
                          [(n, ["ssh-ed25519 BOXKEY", "me@box"]) for n in ("pve1", "pve2")])
         self.assertIn("added the key of box to pve1", self.out.getvalue())
-        self.assertIn("ssh me@10.0.0.5", self.out.getvalue())  # the address, as the name may mean nothing there
+        self.assertIn("on box, use: ssh pve1", self.out.getvalue())
         self.assertEqual(self.l.machines.get("box")["nodes"], ["pve1", "pve2"])
 
     def test_authorize_one_node(self):
@@ -1963,10 +1974,103 @@ class MachineTest(Base):
         self.assertIn("added the key of box to pve2", self.out.getvalue())
         self.assertEqual(self.l.machines.get("box")["nodes"], ["pve2"])
 
+    def names(self):
+        return [data for _, _, _, data, _ in self.sent if "NODE=" in data]
+
+    def test_authorize_teaches_the_machine_the_nodes(self):
+        self.authorize("box", "--yes")
+        self.assertEqual(len(self.names()), 2)
+        for line in ("NODE=pve1\n", "ADDRESS=10.0.0.5\n", "PORT=22\n", "LOGIN=me\n",
+                     "HOSTS='pve1,10.0.0.5 %s'\n" % self.KEY):
+            self.assertIn(line, self.names()[0])
+        self.l.ssh_settings = lambda address: {"hostname": address, "user": "root", "port": "2222"}  # only DNS knows it
+        self.authorize("box", "--node", "pve1", "--yes")
+        self.assertIn("ADDRESS=192.0.2.11\n", self.names()[0])
+        self.assertIn("HOSTS='[pve1]:2222,[192.0.2.11]:2222 %s'\n" % self.KEY, self.names()[0])
+
+    def test_authorize_keeps_the_machines_own_entry(self):
+        self.replies["NODE="] = "kept 10.9.9.9\n"
+        self.authorize("box", "--node", "pve1", "--yes")
+        self.assertIn("keeping its own entry for pve1 (10.9.9.9)", self.err.getvalue())
+
+    def test_authorize_names_script(self):
+        """The real script, with an ssh that finds HostName in the config."""
+        home, tools = os.path.join(self.dir, "home"), os.path.join(self.dir, "tools")
+        os.makedirs(os.path.join(home, ".ssh"))
+        os.mkdir(tools)
+        with open(os.path.join(tools, "ssh"), "w") as f:
+            f.write('#!/bin/sh\nh=$(awk -v n="$3" \'$1=="Host" {on=($2==n)} on && $1=="HostName" {print $2; exit}\' '
+                    '~/.ssh/config)\necho "user x"\necho "hostname ${h:-$3}"\n')
+        os.chmod(f.name, 0o755)
+        config, known = (os.path.join(home, ".ssh", x) for x in ("config", "known_hosts"))
+        with open(config, "w") as f:
+            f.write("Host pve2\n  HostName 10.9.9.9")
+        with open(known, "w") as f:
+            f.write("old ssh-ed25519 K")
+
+        def run(node, address="192.0.2.11"):
+            script = lab.script_with(lab.MACHINE_NODE_NAME, NODE=node, ADDRESS=address, PORT=22, LOGIN="root",
+                                     HOSTS="%s,%s %s" % (node, address, self.KEY))
+            return subprocess.run(["bash", "-s"], input=script, env={"HOME": home, "PATH": tools + ":/usr/bin:/bin"},
+                                  stdout=subprocess.PIPE, text=True, check=True).stdout
+        self.assertEqual([run("pve1"), run("pve1"), run("pve2"), run("pve3", "pve3"), run("pve3", "pve3")],
+                         ["added\n", "kept 192.0.2.11\n", "kept 10.9.9.9\n", "added\n", "kept pve3\n"])
+        with open(config) as f:
+            text = f.read()
+        self.assertTrue(text.startswith("Host pve2\n  HostName 10.9.9.9\n"))
+        self.assertIn("Host pve1\n  HostName 192.0.2.11\n  Port 22\n  User root\n", text)
+        self.assertEqual((text.count("Host pve1"), text.count("Host pve3")), (1, 1))
+        with open(known) as f:
+            lines = f.read().splitlines()
+        self.assertEqual((lines[0], lines.count("pve1,192.0.2.11 " + self.KEY)), ("old ssh-ed25519 K", 1))
+        self.assertNotIn("pve2,192.0.2.11 " + self.KEY, lines)  # its own entry, so its own trust
+
+    def provision_with(self, network):
+        self.l.runner.domain_name = lambda node: node + ".lan" if node == "pve1" else None
+        self.replies["NODES="], self.l.cfg["provision"] = network, []
+        self.add()
+        self.assertEqual(self.call(self.l, "provision", "box"), 0)
+        return self.err.getvalue()
+
+    def test_provision_checks_the_network(self):
+        said = self.provision_with("unknown=pve1.lan\nunreachable=pve1\nunreachable=pve2\nroutes=off\n")
+        data, = [d for _, _, _, d, _ in self.sent if "NODES=" in d]
+        self.assertIn("NODES='pve1 10.0.0.5 22\npve2 10.0.0.5 22'\n", data)
+        self.assertIn("NAMES=pve1.lan\n", data)
+        self.assertIn("box cannot reach pve1, pve2", said)
+        self.assertIn("box cannot look up pve1.lan", said)
+        self.assertIn("sudo tailscale set --accept-routes", said)
+
+    def test_provision_is_quiet_about_a_good_network(self):
+        self.assertNotIn("warning", self.provision_with("routes=off\n"))
+
+    def test_provision_does_not_blame_tailscale_if_it_takes_routes(self):
+        said = self.provision_with("unreachable=pve1\n")
+        self.assertIn("cannot reach pve1", said)
+        self.assertNotIn("tailscale", said)
+
+    def test_network_script(self):
+        tools = os.path.join(self.dir, "tools")
+        os.mkdir(tools)
+        for name, does in {"timeout": 'shift; exec "$@"', "getent": '[ "$2" = good.lan ]',
+                           "tailscale": "echo '  \"RouteAll\": false,'"}.items():
+            with open(os.path.join(tools, name), "w") as f:
+                f.write("#!/bin/sh\n" + does + "\n")
+            os.chmod(f.name, 0o755)
+        with socket.socket() as up:
+            up.bind(("127.0.0.1", 0))
+            up.listen()
+            script = lab.script_with(lab.NETWORK_CHECK, NAMES="good.lan bad.lan", NODES="a 127.0.0.1 %d\nb 127.0.0.1 0" % up.getsockname()[1])
+            p = subprocess.run(["bash", "-s"], input=script, env={"PATH": tools + ":/usr/bin:/bin"},
+                               stdout=subprocess.PIPE, text=True, check=True)
+        self.assertEqual(sorted(p.stdout.splitlines()), ["routes=off", "unknown=bad.lan", "unreachable=b"])
+
     def test_authorize_says_if_the_machine_cannot_log_in(self):
+        self.replies["NODES="] = "unreachable=pve1\nroutes=off\n"
         self.assertEqual(self.authorize("box", "--yes", login=(255, "", "ssh: connect: timed out")), 1)
         self.assertIn("box cannot log in to pve1", self.err.getvalue())
         self.assertIn("timed out", self.err.getvalue())
+        self.assertEqual(self.err.getvalue().count("--accept-routes"), 1)
 
     def test_rm_names_the_nodes_that_still_have_its_key(self):
         self.authorize("box", "--yes")
