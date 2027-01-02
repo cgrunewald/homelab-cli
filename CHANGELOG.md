@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.8.0 - 2027-01-02
 
 - `lab machine authorize nas` puts the SSH key of a Linux machine on every Proxmox node, or on the one in
   `--node`, so that the machine can log in there. It asks first, makes `ssh pve1` work on
